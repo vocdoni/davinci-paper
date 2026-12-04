@@ -22,6 +22,7 @@
 \newcommand{\Q}{\mathsf{Q}}
 \newcommand{\R}{\mathsf{R}}
 \newcommand{\DA}{\mathsf{DA}}
+\newcommand{\Hub}{\mathsf{Hub}}
 \newcommand{\Hb}{\mathsf{H}}
 \newcommand{\XOF}{\mathsf{XOF}}
 \newcommand{\Encaps}{\mathsf{Encaps}_{\mathrm{KEM}}}
@@ -709,5 +710,156 @@ sent or stored as a KEM ciphertext or key (the only items whose size depends on 
 \end{tikzpicture}}
 \end{center}
 \end{landscape}
+
+% ===========================================================================
+\appendix
+\section{Variant: KEM transport through a Wardens Hub}\label{sec:hub}
+
+\subsection{DA cost of the base protocol as a function of the KEM ciphertext size}\label{sec:dacost}
+
+The batch formula below is an estimate.
+
+Let $c = |ct_i|$ be the KEM ciphertext size, $K$ the admitted packages of a batch,
+$\id{FW} \le K$ its first writes, $n_f$ the active fields and $B = 126{,}976$ the payload
+bytes of one blob; a batch may span at most 32 blobs (\S8.6).
+\begin{align*}
+\id{pkg}(c) &= 72 + \nu\,(32 + c + 8 n_f) && \text{(\S8.6)}\\
+\id{batch}(c) &\approx K \cdot \id{pkg}(c) + 8(K + \id{FW}) + \nu\,(c + 96) + 32 && \text{(estimate)}\\
+\id{blobs}(c) &= \lceil \id{batch}(c) / B \rceil \\
+K_{\max}(c) &= \big\lfloor (32B - \nu\,(c + 96) - 32) / (\id{pkg}(c) + 16) \big\rfloor
+\end{align*}
+$K_{\max}(c)$ is the largest number of packages one batch can hold under the 32-blob cap:
+the cap's bytes minus the fixed per-batch payload, divided by the bytes each package
+costs (its own size plus 8 B in the write log and, worst case, 8 B in the first-write
+list). A batch larger than $K_{\max}$ must be split, so $K_{\max}$ bounds how much work one
+batch proof amortizes and how many packages one settlement transaction can admit. It
+is a DA bound only: proving time per package binds first once $K_{\max}$ is in the
+thousands.
+
+Under the variant of Section~\ref{sec:hubvariant} the package carries a 32-byte hash per
+ciphertext instead of the ciphertext, so $\id{pkg}$ no longer depends on $c$; only the
+$\nu$ per-batch wraps, still in $\DA$, do:
+\begin{align*}
+\id{pkg}' &= 72 + \nu\,(64 + 8 n_f), &
+\id{batch}'(c) &\approx K \cdot \id{pkg}' + 8(K + \id{FW}) + \nu\,(c + 96) + 32 .
+\end{align*}
+In both designs the batch guest hashes every per-package ciphertext (\S8.7 in the base
+protocol; clause (k) in the variant), so the ciphertext bytes hashed and proven inside the
+sequencer's proof per batch are
+\[
+\id{hashed}(c) = K \cdot \nu \cdot c \qquad (\text{plus } \nu \cdot c \text{ for the per-batch wraps}),
+\]
+about $K \cdot \nu \cdot \lceil c/64 \rceil$ Blake3 compressions. This cost does not move
+with the ciphertexts: it is the same whether they go to $\DA$ or to $\Hub$.
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+$\nu = 8$, $n_f = 16$, $K = \id{FW} = 256$ & $c$ & $\id{pkg}$ & $\id{batch}$ & blobs & $K_{\max}$ \\ \midrule
+\multicolumn{6}{@{}l}{\emph{Base protocol: ciphertexts in the package, in $\DA$}} \\
+ML-KEM-768 (pinned) & 1,088 B & 10,056 B & 2.59 MB & 21 & 402 \\
+HQC-128 & 4,497 B & 37,328 B & 9.60 MB & 76 & 107 \\
+HQC-192 & 9,042 B & 73,688 B & 18.9 MB & 150 & 54 \\
+Classic McEliece 460896 (withdrawn, \S8.6) & 156 B & 2,600 B & 0.67 MB & 6 & 1,552 \\ \midrule
+\multicolumn{6}{@{}l}{\emph{Variant (Section~\ref{sec:hubvariant}): ciphertexts to the Hub, hashes in the package}} \\
+ML-KEM-768 & 1,088 B & 1,608 B & 0.43 MB & 4 & 2,496 \\
+HQC-128 & 4,497 B & 1,608 B & 0.45 MB & 4 & 2,479 \\
+HQC-192 & 9,042 B & 1,608 B & 0.49 MB & 4 & 2,456 \\
+Classic McEliece 460896 & 156 B & 1,608 B & 0.42 MB & 4 & 2,500 \\ \bottomrule
+\end{tabular}
+\end{center}
+HQC-128 is NIST level 1; the level-matched comparison to ML-KEM-768 is HQC-192.
+
+\subsection{The variant}\label{sec:hubvariant}
+
+The ciphertexts $(ct_{v,i})_i$ are the only KEM-sized part of a package and most of a
+batch's bytes. This variant keeps every proof, commitment and tally rule of
+Sections~\ref{sec:cast}--\ref{sec:correct} and changes only where the ciphertexts travel:
+to a relay, the \textbf{Wardens Hub} $\Hub$, instead of $\DA$. The rest of the package,
+the per-batch wraps $w_{b,i}$ ($\nu$ per batch, not per package) and all ceremony traffic
+are published as before.
+
+Note that the base protocol already hashes the ciphertexts inside the batch proof:
+the guest recomputes $\id{pkgDigest} = \Hb(\pkg)$ with $(ct_i)_i \subset \pkg$, the
+ballot statement's $\Hb((ct_i)_i)$, and each $\Hb(ct_{v,i})$ of the column records
+(\S8.7). The variant adds no hashing; it only stops publishing the bytes.
+
+\paragraph{New party.} $\Hub$: a relay with a registered account and signing key (\S4),
+\emph{trusted for availability only}. It sees what $\DA$ showed everyone in the base
+protocol, ciphertexts and their $\id{voteID}$, and nothing more. A deployment MAY run
+several hubs.
+
+\paragraph{Modified batch relation.} The sequencer now proves
+\[
+\rel{batch}' = \bigwedge_{v \in B_b} \rel{admission}'(v) \;\wedge\; \rel{transition},
+\]
+where $\rel{admission}'$ is $\rel{admission}$ with clauses (a)--(f) of
+Section~\ref{sec:batch} plus the two per-package clauses (k) and (l) introduced
+below (lettered after the batch relation's (a)--(j) so no clause is renamed), and
+$\rel{transition}$, clauses (g)--(j), is unchanged. Same prover, same system (ZisK, wrapped),
+one more public value in the statement ($\id{custodyRoot}$).
+
+\paragraph{What changes.}
+\begin{enumerate}
+\item \emph{Package split.} The voter publishes a hash per ciphertext instead of the
+  ciphertext:
+  \[
+  \pkg^{\mathrm{pub}} = \big(\id{version}, \id{processID}, \id{voteID}, E, (\id{hct}_i)_i, (h_i)_i, \id{pkgCommit}\big),
+  \]
+  \[
+  \id{hct}_i = \Hb(ct_i),\qquad
+  \pkg^{\mathrm{kem}} = (ct_i)_i ,
+  \]
+  with $\id{pkgDigest} = \Hb(\pkg^{\mathrm{pub}})$ and $(\id{hct}_i)_i$ in the ballot statement
+  in place of $\Hb((ct_i)_i)$. $\pkg^{\mathrm{pub}}$ is $72 + \nu(64 + 8 n_f)$ bytes
+  ($1{,}608$ B at $\nu = 8$, $n_f = 16$), independent of the KEM.
+\item \emph{Submission.} $\V \to \Q$: $(\pkg^{\mathrm{pub}}, \pkg^{\mathrm{kem}}, \pi^{ballot}, \id{censusProof})$, as before.
+\item \emph{Hashes proven.} The batch guest takes $(ct_{v,i})_i$ as private witness and
+  $\rel{admission}$ gains
+  \begin{itemize}
+  \item[(k)] \emph{transport hash}: $\id{hct}_{v,i} = \Hb(ct_{v,i})$ for all $i$,
+  \end{itemize}
+  so every published hash is proven to be the hash of bytes the sequencer held and
+  forwards to $\Hub$ (step 4). This is the same hashing the base guest already does
+  (\S8.7); only the bytes stop being published.
+\item \emph{Custody.} $\Q \to \Hub$: $(\id{pkgDigest}_v, (ct_{v,i})_i)$. $\Hub$ checks the
+  hashes, stores the ciphertexts and periodically posts to $\R$, from its account, a
+  \textbf{custody root} over the $\id{pkgDigest}$s it holds. $\rel{admission}$ gains
+  \begin{itemize}
+  \item[(l)] \emph{custody}: $\id{pkgDigest}_v$ is a leaf under a $\id{custodyRoot}$ that
+    $\R$ has recorded (carried in the batch statement),
+  \end{itemize}
+  so ``admitted'' still implies an accountable party holds every warden's ciphertext.
+\item \emph{Publication.} $\Q \to \DA$: $\pkg^{\mathrm{pub}}_{v_1} \cat \dots \cat \pkg^{\mathrm{pub}}_{v_K} \cat \id{FW}_b \cat \id{PL}_b$.
+  $\id{CR}(v,i)$ already carries $\id{hct}_{v,i}$, so views, complaints and contributions are
+  untouched.
+\item \emph{Delivery.} $\Hub \to \W_i$: $(\id{pkgDigest}_v, ct_{v,i})$ once the batch
+  settles; an offline warden's messages wait, and $\Hub$ retains every ciphertext through
+  the retention period (the role \S4 gave to warden self-capture and archives). Warden
+  $i$ accepts a delivery iff $\Hb(ct_{v,i}) = \id{hct}_{v,i}$ of its column record, then
+  scans as in \eqref{eq:open}. Anyone can run that check: $\id{hct}_{v,i}$ is in the
+  published package, the ballot statement and $\id{CR}(v,i)$ under $\id{viewsRoot}_b$, and
+  (k) proves it hashes real bytes, so a delivered ciphertext is linked to the verified
+  proof and a wrong one is rejected by the hash, not by trust in $\Hub$.
+\end{enumerate}
+
+\paragraph{What moves.}
+\begin{itemize}
+\item \emph{Integrity and privacy: unchanged.} The tally depends on the commitments $h$,
+  never on transport (\S10.2); $\Hub$ learns what the public learned before. Ciphertexts
+  are no longer public forever, so a future KEM break must first obtain them from $\Hub$
+  or a warden: the harvest-now surface shrinks.
+\item \emph{Availability of transport: from any archive to $\Hub$.} A $\Hub$ that attests
+  custody and then withholds deprives the affected wardens of their openings; they can
+  neither contribute nor complain, since non-delivery is not provable. This is the
+  availability lever malformed transport already is (\S10.2), now held by one designated
+  party: the $\nu - \theta$ margin absorbs it per warden, withholding from more stalls the
+  tally, and the fault is attributable off-chain, never provable on-chain.
+\item \emph{Admission latency.} A package is admissible only after $\Hub$ has posted a
+  root covering it. The custody root is an account-authorized, proof-less message, the
+  same liveness-only classical dependency as warden joins (\S4, \S12.5).
+\end{itemize}
+
+\paragraph{DA effect.} A 256-package batch at $\nu = 8$, $n_f = 16$ drops from about
+$2.6$ MB (21 blobs) to about $0.42$ MB (4 blobs), independent of the KEM: a larger
+ciphertext changes only $\Hub$'s storage and the wardens' bandwidth, $\nu \cdot c$ per package.
 
 \end{document}
