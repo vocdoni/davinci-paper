@@ -333,13 +333,16 @@ nothing.
 each warden's column of the batch,
 \[
 \id{CR}(v,i) = \big(\id{voteID}_v, \id{pkgDigest}_v, e_{v,i,1..n_f}, h_{v,i}, \Hb(ct_{v,i})\big),\qquad
+\]
+\[
 \id{viewsRoot}_b = \Hb\big(\id{viewsRoot}_{b-1},\ (\id{CR}(v,i))_{v \in B_b,\, i \in [\nu]},\ \id{FW}_b,\ \id{PL}_b\big),
 \]
 a running hash per warden, folded into one root and stored in the state tree. Every record
 is recomputable from the published packages; the views add no bytes.
 
 \paragraph{Batch proof and settlement (\S8.6).} The statement is
-$\mathsf{x}_{\mathrm{batch}} = (\ctx, b, \id{root}_{b-1}, \id{root}_b, K, |\id{FW}_b|, \id{votersCount}_b, \id{censusRoot}, \id{pqKeyRoot}, \id{blobsDigest}_b)$, with $\id{censusRoot}$ and $\id{pqKeyRoot}$ the values $\R$ holds for the election, never prover-chosen,
+$$\mathsf{x}_{\mathrm{batch}} = (\ctx, b, \id{root}_{b-1}, \id{root}_b, K, |\id{FW}_b|, \id{votersCount}_b, \id{censusRoot}, \id{pqKeyRoot}, \id{blobsDigest}_b),$$
+with $\id{censusRoot}$ and $\id{pqKeyRoot}$ the values $\R$ holds for the election, never prover-chosen,
 where $\id{blobsDigest}_b$ commits to the published bytes
 $\pkg_{v_1} \cat \dots \cat \pkg_{v_K} \cat \id{FW}_b \cat \id{PL}_b$. Besides
 $\rel{admission}$ for every admitted package, the program proves the per-batch relation
@@ -407,15 +410,43 @@ and simply revotes. An excluded package is dropped from the count; the exclusion
 public, the ballot is not.
 \end{intuition}
 
+\paragraph{Example: a complaint during casting.} A voter's buggy client builds a package
+whose $ct_i$ does not decapsulate to the $K_i$ it committed to in $h_i$; the ballot proof
+cannot see this, so the package is otherwise valid.
+\begin{enumerate}
+\item $\V \to \Q$: the package, its ballot proof and census proof.
+\item $\Q$ batches it, proves the batch, and $\R$ settles it: the package is admitted and
+  its bytes are in the blobs. Only now does anything exist to complain about.
+\item $\W_i$ reads the new records of its column, computes \eqref{eq:open} for the package
+  and finds $h_{v,i}$ does not match its opening. Every other warden's cell opens fine.
+\item $\W_i \to \R$: a $\rel{cmpl}$ proof. $\R$ adds $\id{pkgDigest}_v$ to $X$; the exclusion
+  is public, the reason is not.
+\item The voter's client sees its receipt $\id{voteID}_v$ excluded and casts a fresh
+  package for the same slot. The new package is the slot's latest write and counts; the
+  excluded one is superseded.
+\end{enumerate}
+Had $\W_i$ stayed silent instead, it could not have produced a contribution (\S\ref{sec:contrib}, clause (iii)
+needs an opening of every counted $h_{v,i}$), while the other wardens count the package
+normally: malformed transport costs the warden its seat, never the election its result
+(\S10.2). Had $\W_i$ complained only after casting closed, the exclusion would stand and
+the voter could no longer revote, which is why complaints are open from admission.
+
 \paragraph{Freeze (\S9.1, \S9.2).} When casting closes and in-flight batches have landed,
-$\R$ fixes the final root $R_{\mathrm{cast}}$ and batch count $M$. After the complaint
-deadline it freezes $X$ and the snapshot
-\begin{align*}
-\id{snap} &= \big(R_{\mathrm{cast}},\ \id{xDigest},\ M,\ \id{viewsRoot}_M\big),\\
-\id{xDigest} &\leftarrow \mathrm{keccak256}(\id{xDigest} \cat \id{pkgDigest}_v)\quad \text{on each exclusion},
-\end{align*}
-against which every tally proof is stated. $\id{xDigest}$ is a running fold that the
-contract computes itself (hence keccak); tally proofs open it to the set $X$.
+$\R$ fixes the final state root $R_{\mathrm{cast}}$ and batch count $M$. After
+the complaint deadline it freezes $X$ (the exclusion set) and the snapshot
+\begin{equation}\label{eq:snap}
+\id{snap} = \big(R_{\mathrm{cast}},\ \id{xDigest},\ M,\ \id{viewsRoot}_M\big),
+\end{equation}
+against which every tally proof is stated. Here $\id{xDigest}$ commits to $X$ as a running
+fold: with $X = \set{d_1, \dots, d_m}$ in the order the complaints were accepted,
+\begin{equation}\label{eq:xdigest}
+\id{xDigest}_0 = 0,\qquad \id{xDigest}_j = \mathrm{keccak256}(\id{xDigest}_{j-1} \cat d_j),\qquad
+\id{xDigest} = \id{xDigest}_m,
+\end{equation}
+updated by the contract itself on each exclusion (hence keccak), with duplicates rejected.
+A tally proof that claims to apply $X$ replays \eqref{eq:xdigest} from its own copy of the
+set and must reach the frozen $\id{xDigest}$: that is how $X$ enters $\rel{contrib}$
+(Section~\ref{sec:contrib}, clause (ii)) without the statement listing it.
 
 % ===========================================================================
 \section{Tally}\label{sec:tally}
@@ -501,7 +532,7 @@ and proves $\rel{contrib}$ with public statement $(\ctx, \id{snap}, i, \Hb(D), (
   $\id{viewsRoot}_M$ in $\id{snap}$, every admitted package exactly once;
 \item each $k_b$ is reconstructed by \eqref{eq:kb} from $\theta$ shares opening their
   $cm_{b,\cdot}$, and authenticates $L_b$; slots come from $L_b$; $v^\star_s$ is chosen by
-  \eqref{eq:finalbase}; $X$ is the set hashed in $\id{snap}$;
+  \eqref{eq:finalbase}; $X$ is the set whose fold \eqref{eq:xdigest} equals the $\id{xDigest}$ in $\id{snap}$;
 \item for every counted package, $h_{v,i} = \Hb(\ctx \cat s'_{v,i} \cat K'_{v,i})$: the
   opening matches the admitted commitment (no KEM inside the proof);
 \item for every $k \in D$, $cm_{k,i} = \Hb(y_{k,i} \cat r_{k,i})$;
@@ -587,6 +618,40 @@ Anyone, about integrity & nothing to trust: voter, sequencer and warden each mov
 \bottomrule
 \end{tabular}
 \end{center}
+
+% ===========================================================================
+\section{Proof systems}\label{sec:proofs}
+
+Two proof systems carry every relation (\S6, \S8, \S12.4): the \emph{ballot STARK}, a
+Plonky3 STARK over $\F$ with Blake3 everywhere, proven in the voter's browser (WASM), and
+\emph{ZisK}, a RISC-V zkVM whose guest programs are pinned per registry deployment and
+proven on a GPU. Both are hash-based, hence post-quantum and zero-knowledge. A ZisK proof
+that $\R$ must verify is wrapped in a BN254 PlonK proof for cheap on-chain verification
+(\S12.5, the one non-quantum-safe element, Section~\ref{sec:setting}); off-chain
+verifiers check the inner STARK directly. Ballot proofs are never published and are
+verified only inside the batch guest.
+
+\begin{center}
+\small
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{7.3cm}@{}}
+\toprule
+Relation & System & Prover & Verifier & Statement, introduced in \\
+\midrule
+$\rel{ballot}$ & Plonky3 STARK & voter $\V$, browser & batch guest (in-proof) & one package is a valid masked sharing by the holder of $sk$; Section~\ref{sec:cast} (\S6) \\
+$\rel{keygen}$ & ZisK, wrapped & warden $\W_i$ & $\R$ & a registered KEM pair derives from a committed seed and passes an encaps/decaps self-test; Section~\ref{sec:setting}, Keys (\S4) \\
+$\rel{batch}$ & ZisK, wrapped & sequencer $\Q$ & $\R$ & $\bigwedge_v \rel{admission}(v) \wedge \rel{transition}$: admission of $K$ packages, the state transition, the sealed write log, the column views, the blob binding; Section~\ref{sec:batch} (\S8) \\
+$\rel{cmpl}$ & ZisK, wrapped & warden $\W_i$ & $\R$ & $ct_{v,i}$ does not open to the admitted $h_{v,i}$ under $sk_i$; Section~\ref{sec:freeze} (\S9.2) \\
+$\rel{roster}$ & ZisK, wrapped & anyone & $\R$ & every join envelope's SLH-DSA signature and KEM key validity, yielding $\Pi$; Section~\ref{sec:join} (\S10.4) \\
+$\rel{dealer}$ & ZisK, wrapped & dealer $\W_k \in \Pi$ & $\R$ & the delivered evaluations and commitments come from one polynomial with $g(0) = 0$; Section~\ref{sec:blind} (\S10.3) \\
+$\rel{contrib}$ & ZisK, wrapped & warden $\W_i \in \Pi$ & $\R$ & $S_{i,f}$ sums the openings of every counted final base plus the blinding, over the whole frozen history; Section~\ref{sec:contrib} (\S10.1) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Only $\rel{ballot}$ runs on a voter's device; everything else is proven by a party with a
+GPU. Only $\rel{cmpl}$ ever runs a KEM decapsulation inside a proof, and only the batch guest
+runs encapsulations (for the write-log wraps, Section~\ref{sec:batch}); no tally proof
+touches the KEM, which is what makes malformed transport harmless to the result (\S10.2).
 
 % ===========================================================================
 \clearpage
