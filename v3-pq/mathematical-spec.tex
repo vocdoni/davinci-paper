@@ -5,7 +5,7 @@
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta}
+\usetikzlibrary{arrows.meta,positioning}
 \usepackage{pdflscape}
 \usepackage[hidelinks]{hyperref}
 
@@ -120,11 +120,28 @@ $\DEM.\id{Dec}$ rejects any modified ciphertext. We write
 \[
 \Lock(pk, M) = \big(ct,\ \DEM.\id{Enc}(K, \ctx, M)\big)\quad\text{with } (ct, K) \leftarrow \Encaps(pk)
 \]
-for ``encrypt $M$ so that only the owner of $pk$ can read it''. A keyed extendable-output
-function $\XOF(K, \ctx) \in \F^{n_f}$ turns a KEM secret into a pseudo-random field vector.
+for ``encrypt $M$ so that only the owner of $pk$ can read it''.
 For a relation $\rel{x}$ over (statement, witness), $\pi \leftarrow \Prove_{\rel{x}}(\mathsf{x}; \mathsf{w})$
 and $\Verify_{\rel{x}}(\mathsf{x}, \pi) \in \{0,1\}$; every proof in this protocol is
 zero-knowledge and post-quantum (hash-based STARKs or zkVM proofs, \S12.4). The one non-quantum-safe element is the BN254 PlonK wrapper that makes a zkVM proof cheap to verify on-chain (\S12.5): it affects integrity of settlement, never the confidentiality of any published data, and every off-chain consumer re-verifies the underlying post-quantum proof.
+
+\paragraph{XOF and field elements from bytes (\S2.2).}
+$\XOF(K, \ctx)$ is the keyed Blake3 output stream under key $K$ and context $\ctx$;
+$\XOF(K,\ctx)[a, b)$ denotes its bytes $a$ to $b{-}1$. A field element is drawn from it as
+$\mathrm{LE128}$ of a 16-byte slice: the slice read as a little-endian 128-bit integer,
+reduced mod $p$. The slice is twice the width of the 64-bit $p$ on purpose. Reducing a
+uniform 128-bit integer mod $p$ leaves every residue within $\approx 2^{-96}$ of uniform,
+whereas reducing a uniform 64-bit integer would map the $2^{32} - 1$ values in
+$[p, 2^{64})$ onto the smallest residues and double their probability, a bias of
+$\approx 2^{-32}$; \S2.2 forbids 8-byte slices for this reason. Reducing a longer slice
+discards no security: a mask hides a share $s \in \F$, so a mask uniform in $\F$ is a
+one-time pad over $\F$ and nothing stronger exists; the extra 64 bits are spent on
+flattening the wrap-around, not lost. Unpredictability rests on the 256-bit key $K$, of
+which every output byte is a pseudo-random function, never on how many bytes are read.
+(Rejection sampling would remove the bias entirely but is data-dependent, which is awkward
+inside the ballot circuit; the wide read is the standard hash-to-field choice.) We write
+$\XOF(K,\ctx)_f$ for the element drawn from slice $f$, bytes $[16(f{-}1), 16f)$; this is the
+mask of field $f$ in \eqref{eq:mask}.
 
 Every hash, ciphertext and proof statement below also takes a context tuple
 $\ctx$ naming the chain, registry, election, warden epoch and, where relevant, the package
@@ -216,7 +233,7 @@ With $N = 2^{63}$, the boundary between the slot and vote-identifier namespaces 
 \begin{align}
 &\textit{share:}     && P_f(X) = b_f + \textstyle\sum_{j=1}^{\theta-1} a_{f,j}\, X^j \in \F[X]^{<\theta},\qquad s_{i,f} = P_f(i) \qquad (f \in [n_f],\ i \in [\nu]) \label{eq:share}\\
 &\textit{lock:}      && (ct_i, K_i) \leftarrow \Encaps(pk_i) \qquad (i \in [\nu]) \label{eq:lock}\\
-&\textit{mask:}      && \id{mask}_i = \XOF(K_i, \ctx) \in \F^{n_f},\qquad e_{i,f} = s_{i,f} + \id{mask}_{i,f} \label{eq:mask}\\
+&\textit{mask:}      && \id{mask}_{i,f} = \mathrm{LE128}\big(\XOF(K_i, \ctx)[16(f{-}1), 16f)\big) \bmod p,\qquad e_{i,f} = s_{i,f} + \id{mask}_{i,f} \label{eq:mask}\\
 &\textit{commit:}    && h_i = \Hb(\ctx \cat s_{i,1} \cat \dots \cat s_{i,n_f} \cat K_i) \qquad (i \in [\nu]) \label{eq:hcommit}\\
 &                    && \id{pkgCommit} = \Hb(\ctx \cat \id{slot} \cat pk_{voter} \cat \Hb(h_1 \cat \dots \cat h_\nu) \cat \id{salt}) \label{eq:commit}
 \end{align}
@@ -782,12 +799,14 @@ the guest recomputes $\id{pkgDigest} = \Hb(\pkg)$ with $(ct_i)_i \subset \pkg$, 
 ballot statement's $\Hb((ct_i)_i)$, and each $\Hb(ct_{v,i})$ of the column records
 (\S8.7). The variant adds no hashing; it only stops publishing the bytes.
 
-\paragraph{New party.} $\Hub$: a relay with a registered account and signing key (\S4),
+\subsubsection{New party}\label{sec:hub-party}
+$\Hub$: a relay with a registered account and signing key (\S4),
 \emph{trusted for availability only}. It sees what $\DA$ showed everyone in the base
 protocol, ciphertexts and their $\id{voteID}$, and nothing more. A deployment MAY run
 several hubs.
 
-\paragraph{Modified batch relation.} The sequencer now proves
+\subsubsection{What changes}\label{sec:hub-changes}
+The sequencer now proves
 \[
 \rel{batch}' = \bigwedge_{v \in B_b} \rel{admission}'(v) \;\wedge\; \rel{transition},
 \]
@@ -797,7 +816,7 @@ below (lettered after the batch relation's (a)--(j) so no clause is renamed), an
 $\rel{transition}$, clauses (g)--(j), is unchanged. Same prover, same system (ZisK, wrapped),
 one more public value in the statement ($\id{custodyRoot}$).
 
-\paragraph{What changes.}
+\noindent Step by step:
 \begin{enumerate}
 \item \emph{Package split.} The voter publishes a hash per ciphertext instead of the
   ciphertext:
@@ -841,7 +860,7 @@ one more public value in the statement ($\id{custodyRoot}$).
   proof and a wrong one is rejected by the hash, not by trust in $\Hub$.
 \end{enumerate}
 
-\paragraph{What moves.}
+\subsubsection{What moves in the trust model}\label{sec:hub-trust}
 \begin{itemize}
 \item \emph{Integrity and privacy: unchanged.} The tally depends on the commitments $h$,
   never on transport (\S10.2); $\Hub$ learns what the public learned before. Ciphertexts
@@ -855,11 +874,71 @@ one more public value in the statement ($\id{custodyRoot}$).
   tally, and the fault is attributable off-chain, never provable on-chain.
 \item \emph{Admission latency.} A package is admissible only after $\Hub$ has posted a
   root covering it. The custody root is an account-authorized, proof-less message, the
-  same liveness-only classical dependency as warden joins (\S4, \S12.5).
+  same liveness-only classical dependency as warden joins (\S4, \S12.5). Dropping the
+  attestation removes the latency but breaks ``admitted implies openable'': a sequencer
+  could admit a package and never forward its ciphertexts, leaving some wardens unable
+  to open or complain about a package that counts.
 \end{itemize}
 
-\paragraph{DA effect.} A 256-package batch at $\nu = 8$, $n_f = 16$ drops from about
+\subsubsection{DA effect}\label{sec:hub-da}
+A 256-package batch at $\nu = 8$, $n_f = 16$ drops from about
 $2.6$ MB (21 blobs) to about $0.42$ MB (4 blobs), independent of the KEM: a larger
 ciphertext changes only $\Hub$'s storage and the wardens' bandwidth, $\nu \cdot c$ per package.
+
+% ===========================================================================
+\section{Radix encoding of votes}\label{sec:radix}
+
+A ballot field $b_f \in \F$ (Section~\ref{sec:setting}) can carry a whole
+multi-candidate selection in one element. For $N$ candidates, allocating $B$ bits to
+each, encode the ballot value as
+\[
+v = \sum_{i=1}^{N} 2^{B(i-1)}\, c_i,\qquad c_i \in \{0,1\},
+\]
+where $c_i$ says whether the voter selects candidate $i$. This is a radix-$2^B$
+encoding: each candidate occupies its own $B$-bit block of the element.
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,
+  blk/.style={draw,minimum height=0.8cm,minimum width=2.2cm,font=\normalsize},
+  ann/.style={font=\scriptsize,text=gray!40!black}]
+  \node[blk] (cN) at (0,0) {$c_N$};
+  \node[blk,right=0 of cN] (cN1) {$c_{N-1}$};
+  \node[blk,right=0 of cN1,minimum width=1.2cm] (dots) {$\cdots$};
+  \node[blk,right=0 of dots] (c2) {$c_2$};
+  \node[blk,right=0 of c2] (c1) {$c_1$};
+  \foreach \n in {cN,cN1,c2,c1}
+    \draw[|<->|,thin] ([yshift=-0.22cm]\n.south west) -- ([yshift=-0.22cm]\n.south east) node[midway,below,ann] {$B$ bits};
+  \node[ann,below=0.75cm of cN.south] {$2^{B(N-1)}$};
+  \node[ann,below=0.75cm of cN1.south] {$2^{B(N-2)}$};
+  \node[ann,below=0.75cm of c2.south] {$2^{B}$};
+  \node[ann,below=0.75cm of c1.south] {$2^{0}$};
+  \node[ann,left=0.1cm of cN.west,yshift=-1.0cm,anchor=east] {weight:};
+  \draw[|<->|,thin] ([yshift=0.65cm]cN.north west) -- ([yshift=0.65cm]c1.north east) node[midway,above,font=\small] {encoded value $v$: $N \cdot B$ bits};
+  \node[ann,anchor=south west] at ([yshift=0.08cm]cN.north west) {most significant};
+  \node[ann,anchor=south east] at ([yshift=0.08cm]c1.north east) {least significant};
+\end{tikzpicture}
+\end{center}
+
+Because the tally is a plain sum of ballot values (Lemma~\ref{lem:correct}), adding $m$
+encoded ballots gives
+\[
+T = \sum_{j=1}^{m} v_j = \sum_{i=1}^{N} 2^{B(i-1)}\, t_i,\qquad
+t_i = \sum_{j=1}^{m} c_{j,i},
+\]
+where $t_i$ is the tally of candidate $i$. Provided $m < 2^B$, no block overflows into
+its neighbour, and each tally is read back as
+\[
+t_i = \Big\lfloor \frac{T}{2^{B(i-1)}} \Big\rfloor \bmod 2^B .
+\]
+In $\F = \mathbb{Z}_p$ the aggregate must also not wrap around, i.e.
+\[
+m \sum_{i=1}^{N} 2^{B(i-1)} = m\, \frac{2^{BN} - 1}{2^B - 1} < p .
+\]
+In the protocol's terms this is the registry bound
+$\id{maxValue} \cdot \id{maxVoters} \le 2^{61}$ of Section~\ref{sec:setting} with
+$\id{maxValue} = (2^{BN}-1)/(2^B-1)$ (every candidate selected) and
+$\id{maxVoters} \ge m$; with $p = 2^{64} - 2^{32} + 1$ that leaves $BN \le 61$ bits per
+field, e.g. $N = 6$ candidates at $B = 10$ bits (up to $1{,}023$ voters) or
+$N = 3$ at $B = 20$ (up to $10^6$ voters) in one of the $n_f \le 16$ fields.
 
 \end{document}
