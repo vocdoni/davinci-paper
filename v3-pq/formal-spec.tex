@@ -1,0 +1,944 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pdflscape}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem*{intuition}{Intuition}
+
+% --- notation macros -------------------------------------------------------
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\V}{\mathsf{V}}
+\newcommand{\Org}{\mathsf{O}}
+\newcommand{\W}{\mathsf{W}}
+\newcommand{\Q}{\mathsf{Q}}
+\newcommand{\R}{\mathsf{R}}
+\newcommand{\DA}{\mathsf{DA}}
+\newcommand{\Hub}{\mathsf{Hub}}
+\newcommand{\Hb}{\mathsf{H}}
+\newcommand{\XOF}{\mathsf{XOF}}
+\newcommand{\Encaps}{\mathsf{Encaps}_{\mathrm{KEM}}}
+\newcommand{\Decaps}{\mathsf{Decaps}_{\mathrm{KEM}}}
+\newcommand{\DEM}{\mathsf{DEM}}
+\newcommand{\Lock}{\mathsf{Lock}}
+\newcommand{\kem}{\textsuperscript{\textcolor{purple!80!black}{\sffamily\tiny KEM}}}
+\newcommand{\Prove}{\mathsf{Prove}}
+\newcommand{\Verify}{\mathsf{Verify}}
+\newcommand{\cat}{\,\|\,}
+\newcommand{\sample}{\leftarrow\!\!\!\mbox{\tiny\$}\;}
+\newcommand{\id}[1]{\mathsf{#1}}
+\newcommand{\pkg}{\id{Pkg}}
+\newcommand{\set}[1]{\{#1\}}
+\newcommand{\rel}[1]{\mathcal{R}_{\mathrm{#1}}}
+\newcommand{\ctx}{\id{ctx}}
+
+\title{DAVINCI v3-PQ: Formal Specification}
+\author{Vocdoni}
+\date{Draft, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document gives the minimal mathematics needed to see why DAVINCI v3-PQ works: how a
+ballot becomes shares, how shares become a tally without any decryption key ever existing,
+and which proof ties each step to the previous one. It omits byte encodings,
+domain-separation strings, contract storage, authentication variants and deadline
+arithmetic; those live in the prose specification (\texttt{spec.md}, cited as \S$n$),
+which remains normative. Every equation here is a simplification of one there, never a
+new rule.
+\end{abstract}
+
+\tableofcontents
+
+% ===========================================================================
+\section{Setting}\label{sec:setting}
+
+\paragraph{Parties.}
+\begin{center}
+\begin{tabular}{@{}ll>{\raggedright\arraybackslash}p{9.6cm}@{}}
+\toprule
+Symbol & Party & Role and secrets \\
+\midrule
+$\V$ & voter & holds a census identity and a hash-based key $pk_{PQ} = \Hb(sk)$ \\
+$\Org$ & organizer & creates the election: census, ballot rules, committee \\
+$\W_i$, $i\in[\nu]$ & key warden & long-term KEM pair $(pk_i, sk_i)$ and a signing key, registered on-chain before any election; after the election any $\theta$ of them produce the result \\
+$\Q$ & sequencer & permissionless; collects packages, proves batches; trusted for nothing \\
+$\R$ & registry & the Ethereum contract: verifies every proof, keeps the public state, computes the result \\
+$\DA$ & blob storage & untrusted storage of every published byte \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Keys.}
+\begin{center}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{8.4cm}@{}}
+\toprule
+Key & Holder, lifetime & Scheme and use \\
+\midrule
+$(sk, pk_{PQ})$, $pk_{PQ} = \Hb(sk)$ & voter; until replaced & \textbf{no signature scheme}: $sk$ is a random 256-bit secret and $pk_{PQ}$ its hash. The voter authenticates a package by proving knowledge of $sk$ inside the ballot proof (Section~\ref{sec:cast}, (iv)). Enrolled in an address-keyed key map (\S11) \\
+$\id{address}$ & voter; permanent & Ethereum ECDSA account. Census identity of a Merkle census; authorizes the enrollment of $pk_{PQ}$ and, in hybrid elections, co-signs packages (\S11) \\
+$(sk_i, pk_i)$ & warden $i$; per epoch & ML-KEM-768 pair. Every package and every batch payload encapsulates to $pk_i$ (Sections~\ref{sec:cast}, \ref{sec:batch}); $\Hb(pk_i)$ registered on-chain (\S4) \\
+$(sk^{sig}_i, pk^{sig}_i)$ & warden $i$; per epoch & SLH-DSA-SHA2-128s pair. Signs the warden's ceremony messages (join envelopes, bundles, Section~\ref{sec:tally}); verified off-chain by the other wardens, never on-chain (\S4) \\
+settlement account & warden $i$; per epoch & Ethereum account that sends the warden's proof-less transactions (joins, closure signals); classical, affects only liveness (\S4, \S12.5) \\
+$(esk_i, epk_i)$ & warden $i$; one tally attempt & ephemeral ML-KEM-768 pair. All ceremony deliveries encapsulate to $epk_i$, never to $pk_i$; $esk_i$ is destroyed at finalization (Section~\ref{sec:join}) \\
+\midrule
+$K_i$ & voter and warden $i$; one package & KEM shared secret of the lock step; seeds warden $i$'s mask stream (Section~\ref{sec:cast}) \\
+$k_b$ & sequencer and committee; one batch & batch key encrypting the write log, Shamir-shared $\theta$-of-$\nu$ to the wardens (Section~\ref{sec:batch}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+$[n] = \{1,\dots,n\}$; $x \sample S$ is a uniform sample. ``$A \to B: m$'' is a message,
+``$A \to \DA: m$'' a publication, ``$A \to \R: m$'' a transaction that $\R$ verifies
+before changing state.
+
+\paragraph{Field and parameters (\S2).}
+All arithmetic is in $\F = \mathbb{Z}_p$, $p = 2^{64} - 2^{32} + 1$. There are
+$\nu \le 8$ wardens and a threshold $\theta \le \nu$; warden $i$ is identified with the
+evaluation point $X = i$. $\F[X]^{<\theta}$ denotes the polynomials over $\F$ of degree $< \theta$ in the formal variable $X$. A ballot is a vector $b = (b_1,\dots,b_{n_f}) \in \F^{n_f}$, one
+value per option, already weighted, where $n_f \le 16$ is the number of fields (options)
+the election's ballot mode activates. The election bounds satisfy
+$\id{maxValue}\cdot\id{maxVoters} \le 2^{61}$ and $n_f \cdot \id{maxValue}^{\id{costExponent}} < 2^{61}$,
+both checked by $\R$ at creation (\S2.3), so a sum of ballots and a ballot's cost in $\F$
+equal the sums over the integers.
+
+\paragraph{Primitives, abstractly (\S2, \S2.1).}
+$\Hb$ is a collision-resistant hash. The KEM is ML-KEM-768:
+$(ct, K) \leftarrow \Encaps(pk)$ and $K = \Decaps(sk, ct)$; $ct$ is public, $K$ is a
+256-bit secret that only the holder of $sk$ can recover. $\DEM.\id{Enc}(K, A, M)$ is
+hash-based authenticated encryption of $M$ under $K$ with associated data $A$;
+$\DEM.\id{Dec}$ rejects any modified ciphertext. We write
+\[
+\Lock(pk, M) = \big(ct,\ \DEM.\id{Enc}(K, \ctx, M)\big)\quad\text{with } (ct, K) \leftarrow \Encaps(pk)
+\]
+for ``encrypt $M$ so that only the owner of $pk$ can read it''.
+For a relation $\rel{x}$ over (statement, witness), $\pi \leftarrow \Prove_{\rel{x}}(\mathsf{x}; \mathsf{w})$
+and $\Verify_{\rel{x}}(\mathsf{x}, \pi) \in \{0,1\}$; every proof in this protocol is
+zero-knowledge and post-quantum (hash-based STARKs or zkVM proofs, \S12.4). The one non-quantum-safe element is the BN254 PlonK wrapper that makes a zkVM proof cheap to verify on-chain (\S12.5): it affects integrity of settlement, never the confidentiality of any published data, and every off-chain consumer re-verifies the underlying post-quantum proof.
+
+\paragraph{XOF and field elements from bytes (\S2.2).}
+$\XOF(K, \ctx)$ is the keyed Blake3 output stream under key $K$ and context $\ctx$;
+$\XOF(K,\ctx)[a, b)$ denotes its bytes $a$ to $b{-}1$. A field element is drawn from it as
+$\mathrm{LE128}$ of a 16-byte slice: the slice read as a little-endian 128-bit integer,
+reduced mod $p$. The slice is twice the width of the 64-bit $p$ on purpose. Reducing a
+uniform 128-bit integer mod $p$ leaves every residue within $\approx 2^{-96}$ of uniform,
+whereas reducing a uniform 64-bit integer would map the $2^{32} - 1$ values in
+$[p, 2^{64})$ onto the smallest residues and double their probability, a bias of
+$\approx 2^{-32}$; \S2.2 forbids 8-byte slices for this reason. Reducing a longer slice
+discards no security: a mask hides a share $s \in \F$, so a mask uniform in $\F$ is a
+one-time pad over $\F$ and nothing stronger exists; the extra 64 bits are spent on
+flattening the wrap-around, not lost. Unpredictability rests on the 256-bit key $K$, of
+which every output byte is a pseudo-random function, never on how many bytes are read.
+(Rejection sampling would remove the bias entirely but is data-dependent, which is awkward
+inside the ballot circuit; the wide read is the standard hash-to-field choice.) We write
+$\XOF(K,\ctx)_f$ for the element drawn from slice $f$, bytes $[16(f{-}1), 16f)$; this is the
+mask of field $f$ in \eqref{eq:mask}.
+
+Every hash, ciphertext and proof statement below also takes a context tuple
+$\ctx$ naming the chain, registry, election, warden epoch and, where relevant, the package
+or tally session (\S2.2). It exists only to prevent replay across contexts; we write
+$\ctx$ and never spell it out.
+
+\paragraph{Shamir sharing (\S3).}
+To share $u \in \F$, sample $a_1,\dots,a_{\theta-1} \sample \F$ and set
+\[
+P(X) = u + \sum_{j=1}^{\theta-1} a_j X^j \in \F[X]^{<\theta},\qquad \text{share}_i = P(i)\quad (i \in [\nu]).
+\]
+For any $T \subseteq [\nu]$ with $|T| = \theta$, the Lagrange coefficients at $0$ are
+\begin{equation}\label{eq:lagrange}
+\lambda^T_i = \prod_{j \in T,\, j \ne i} \frac{j}{j-i} \in \F,
+\qquad \sum_{i \in T} \lambda^T_i\, P(i) = P(0) \ \text{for every } P \text{ with } \deg P \le \theta-1.
+\end{equation}
+Two facts carry the whole protocol:
+\begin{itemize}
+\item[\textbf{(S1)}] \emph{Threshold.} Any $\theta$ shares determine $u$ by
+  \eqref{eq:lagrange}; any $\theta-1$ shares are uniformly distributed and independent
+  of $u$.
+\item[\textbf{(S2)}] \emph{Linearity.} If $P$ shares $u$ and $P'$ shares $u'$, then
+  $P + P'$ has degree $\le \theta-1$ and shares $u + u'$: shares of a sum are the sums of
+  the shares.
+\end{itemize}
+
+% ===========================================================================
+\section{The idea in one page}\label{sec:idea}
+
+Each voter shares every ballot value among the wardens. Nobody ever adds anything in
+public. At the end, warden $i$ adds up \emph{its own} shares of every counted ballot and
+publishes that one sum; by (S2) the $\theta$ published sums are $\theta$ points of a single
+polynomial whose value at $0$ is the result:
+\begin{equation}\label{eq:idea}
+F_f(X) = \sum_{\text{counted } v} P^{(v)}_f(X),\qquad
+S_{i,f} = F_f(i),\qquad
+T_f = \sum_{i \in \Gamma} \lambda^\Gamma_i\, S_{i,f} = F_f(0) = \sum_{\text{counted } v} b^{(v)}_f .
+\end{equation}
+No decryption key for ``the votes'' exists, so none can be stolen or leaked. Below
+$\theta$ colluding wardens, every share is noise by (S1).
+
+\begin{intuition}
+Take $\theta = 2$, $\nu = 3$. Alice votes $1$ with the line $P_A(X) = 1 + 4X$, shares
+$(5, 9, 13)$; Bob votes $0$ with $P_B(X) = 2X$, shares $(2, 4, 6)$. Warden $1$ sums its
+column, $5 + 2 = 7$; warden $2$ sums $9 + 4 = 13$. These are two points of
+$F(X) = 1 + 6X$, and the contract reads $F(0) = 1$: one yes-vote. Warden $1$ alone holds
+$5$ and $2$, each consistent with any vote, because for every value $v$ a line passes through
+$(0, v)$ and $(1, 5)$.
+\end{intuition}
+
+Shares cannot be published in the clear, or $\theta$ observers would reconstruct ballots.
+So each share is \emph{masked} with a pseudo-random value that only its warden can
+regenerate, because the mask key is locked to that warden's public key. To everyone else
+the published numbers are uniform noise; warden $i$ unlocks its masks after the election.
+
+The rest of the protocol makes each step of this picture \emph{verifiable}, so that no
+party needs to be trusted for correctness:
+\begin{enumerate}
+\item A voter must prove that the masked shares encode one valid ballot on a polynomial of
+  degree $\le \theta-1$ (Section~\ref{sec:cast}).
+\item Someone must decide which packages count (one voter, one slot, last revote wins)
+  with a proof, and without revealing who revoted (Section~\ref{sec:batch}).
+\item The lock might not open to the committed value; the only party that can check is the
+  warden, and its complaint must itself be a proof (Section~\ref{sec:freeze}).
+\item Each warden must prove that it summed exactly the right column, and the published
+  sums must reveal nothing beyond the result (Section~\ref{sec:tally}).
+\end{enumerate}
+Section~\ref{sec:correct} then proves \eqref{eq:idea} from the relations the proofs
+enforce, and states what each party learns.
+
+% ===========================================================================
+\section{Casting: the ballot package}\label{sec:cast}
+
+Each eligible voter owns one fixed \emph{slot}, a position in the public state recording
+that this voter has voted. A \emph{package} is one cast; a revote is a second package for
+the same slot.
+
+\paragraph{Identifiers (\S2.2, \S5.2, \S11; v2's rules, except the hash in $\id{voteID}$).}
+With $N = 2^{63}$, the boundary between the slot and vote-identifier namespaces of the state tree (Section~\ref{sec:batch}):
+\begin{itemize}
+\item $\id{address}$: the voter's 20-byte Ethereum address, the census identity of a Merkle census (leaf $(\id{address}, \id{weight})$). A CSP census identifies the voter by a signed index $\id{idx}$ instead.
+\item $pk_{PQ} = \Hb(sk)$: the voter's post-quantum key, kept in a separate address-keyed key map pinned at creation, not in the census.
+\item $\id{processID} = \id{address}_{\Org} \cat \mathrm{keccak256}(\id{chainID}_{\mathrm{BE4}} \cat \id{address}_{\R})_{[28..32)} \cat \id{nonce}_{\mathrm{BE7}}$ (31 bytes): assigned by $\R$ at creation; $\id{nonce}$ is the organizer's process counter.
+\item $\id{slot} = 16 + \big(\mathrm{BE64}\big(\mathrm{SHA256}(\texttt{"davinci-slot-v1"} \cat \id{address})_{[0..8)}\big) \bmod (N - 16)\big)$ for a Merkle census, $16 + \id{idx}$ for a CSP census. Census contracts refuse a member whose slot is taken (\S8.2).
+\item $\id{voteID} = N + \big(\Hb(\texttt{"v3/voteid"} \cat \id{processID} \cat \id{address} \cat k) \bmod N\big)$ with $k \sample \{0,1\}^{256}$ kept by the voter as receipt. \refstepcounter{equation}\label{eq:voteid}(\theequation)
+\end{itemize}
+
+\paragraph{Construction, in the browser (\S5.2).}
+\begin{align}
+&\textit{share:}     && P_f(X) = b_f + \textstyle\sum_{j=1}^{\theta-1} a_{f,j}\, X^j \in \F[X]^{<\theta},\qquad s_{i,f} = P_f(i) \qquad (f \in [n_f],\ i \in [\nu]) \label{eq:share}\\
+&\textit{lock:}      && (ct_i, K_i) \leftarrow \Encaps(pk_i) \qquad (i \in [\nu]) \label{eq:lock}\\
+&\textit{mask:}      && \id{mask}_{i,f} = \mathrm{LE128}\big(\XOF(K_i, \ctx)[16(f{-}1), 16f)\big) \bmod p,\qquad e_{i,f} = s_{i,f} + \id{mask}_{i,f} \label{eq:mask}\\
+&\textit{commit:}    && h_i = \Hb(\ctx \cat s_{i,1} \cat \dots \cat s_{i,n_f} \cat K_i) \qquad (i \in [\nu]) \label{eq:hcommit}\\
+&                    && \id{pkgCommit} = \Hb(\ctx \cat \id{slot} \cat pk_{voter} \cat \Hb(h_1 \cat \dots \cat h_\nu) \cat \id{salt}) \label{eq:commit}
+\end{align}
+with $a_{f,j}, \id{salt}$ fresh and $pk_{voter} = (\id{address}, pk_{PQ})$. The public package
+and its digest are
+\[
+\pkg = \big(\id{version},\ \id{processID},\ \id{voteID},\ E = (e_{i,f})_{i,f},\ (ct_i)_i,\ (h_i)_i,\ \id{pkgCommit}\big),\qquad \id{pkgDigest} = \Hb(\pkg),
+\]
+the hash taken over the package's canonical byte encoding (\S5.1).
+
+\begin{intuition}
+The package carries, per warden, one locked box $ct_i$ and $n_f$ masked numbers. Warden
+$i$, and only warden $i$, can open $ct_i$, regenerate $\id{mask}_i$ and recover its shares
+$s_{i,\cdot}$. The commitment $h_i$ pins what warden $i$ \emph{should} find; it is what
+lets a warden later prove that a box did not open correctly
+(Section~\ref{sec:freeze}), and what lets the tally proof use the recovered shares
+without re-running the KEM inside a proof. $\id{pkgCommit}$ binds the package to a slot and
+an identity without revealing either; $\id{voteID}$ is a random-looking identifier whose
+ordering says nothing about the slot.
+\end{intuition}
+
+\paragraph{The ballot proof (\S6).} The voter proves, in the browser, the relation
+$\rel{ballot}$ with public statement
+$\mathsf{x} = (\ctx, \theta, \id{ballotMode}, \id{voteID}, \id{address}, pk_{PQ}, \id{slot}, \id{weight}, E, (h_i)_i, \id{pkgCommit}, \Hb((ct_i)_i))$
+and private witness $\mathsf{w} = (b, (a_{f,j}), (K_i)_i, k, \id{salt}, sk)$, which holds iff
+\begin{enumerate}\renewcommand{\labelenumi}{(\roman{enumi})}
+\item $b$ is a valid ballot for $\id{ballotMode}$ and $\id{weight}$ (ranges, uniqueness, cost);
+\item for all $i, f$:\quad $e_{i,f} - \XOF(K_i, \ctx)_f = b_f + \sum_{j=1}^{\theta-1} a_{f,j}\, i^j$;
+\item $h_i$ and $\id{pkgCommit}$ are computed as in \eqref{eq:hcommit}--\eqref{eq:commit} from those $s_{i,f}$, $K_i$, $\id{slot}$, $pk_{voter}$;
+\item $\id{voteID}$ is computed as in \eqref{eq:voteid}, and $\Hb(sk) = pk_{PQ}$.
+\end{enumerate}
+Condition (ii) is the heart: it forces every published $e_{i,f}$ to be a masked evaluation
+of \emph{one} polynomial of degree $\le \theta - 1$ with constant term $b_f$, so (S1) and
+(S2) apply to it. One thing is deliberately \emph{not} proven: that
+$\Decaps(sk_i, ct_i) = K_i$. Proving a lattice KEM inside a browser proof is the single
+expensive step this design avoids; Section~\ref{sec:freeze} covers it from the other side.
+
+\paragraph{Submission (\S5.4).}
+$\V \to \Q$ over a private channel: $(\pkg, \pi^{ballot}, \id{censusProof})$. The voter keeps
+$\id{voteID}$ as its receipt. Before submitting, the client can open any candidate package
+on a second device for inspection; an opened package is discarded and rebuilt with fresh
+randomness (\S5.2), so a cheating client is caught.
+
+% ===========================================================================
+\section{Batching: a proven state transition}\label{sec:batch}
+
+A sequencer collects packages and settles them in batches. Throughout, $v$ indexes a
+package (one cast; a revoting voter produces several $v$ for the same slot), $b$ a batch,
+$i$ a warden and $f$ a field. The public state is a sparse
+Merkle tree over 64-bit keys (\S7; v2's layout) with root $\id{root}_b$ after batch $b$.
+Its key space has three namespaces, with $N = 2^{63}$:
+\begin{center}
+\begin{tabular}{@{}lll@{}}\toprule
+Keys & Leaf & Written by \\ \midrule
+$0..15$ & election configuration (below) & the first batch (genesis); later only $\id{0x8}$ \\
+$16..N-1$ & $\id{slot} \mapsto \id{OCCUPIED}$ & every slot written at least once \\
+$N..2^{64}-1$ & $\id{voteID}_v \mapsto \id{pkgDigest}_v$ & every admitted package \\ \bottomrule
+\end{tabular}
+\end{center}
+The configuration leaves are $\id{0x0}$ = $\id{processID}$, $\id{0x2}$ = $\id{ballotMode}$,
+$\id{0x3}$ = $\id{wardenSetHash}$ (v2's election key), $\id{0x6}$ = $\id{censusOrigin}$,
+$\id{0x7}$ = $\id{ballotVKHash}$ (the only ballot proofs accepted), $\id{0x8}$ =
+$\id{viewsRoot}_b$ (the per-warden column-view commitment, \S8.7); $\id{0x1}$, $\id{0x4}$,
+$\id{0x5}$ and $\id{0x9}..\id{0xF}$ are reserved. The whole batch computation runs inside a
+zkVM and is covered by one proof (\S8).
+
+\paragraph{Admission (\S8.1, \S8.2).} For each candidate package $v$ the program proves the relation $\rel{admission}(v)$:
+\begin{enumerate}\renewcommand{\labelenumi}{(\alph{enumi})}
+\item \emph{ballot}: $\Verify_{\rel{ballot}}(\mathsf{x}_v, \pi^{ballot}_v) = 1$, so the package is well-formed and authored by the holder of $sk_v$ (Section~\ref{sec:cast});
+\item \emph{census}: $\id{address}_v$ is in the census under $\id{censusRoot}$ with weight $\id{weight}_v$, by a Merkle membership path;
+\item \emph{key}: $pk_{PQ,v}$ is the key enrolled for $\id{address}_v$ in the key map, by a membership path under $\id{pqKeyRoot}$;
+\item \emph{slot}: $\id{slot}_v$ is derived from the census identity by the slot rule of Section~\ref{sec:cast}, and the slots of $B_b$ are pairwise distinct (one ballot per slot per batch);
+\item \emph{freshness}: $\id{voteID}_v \notin \id{root}_{b-1}$, by a Merkle non-membership path, and the $\id{voteID}$s of $B_b$ are distinct. Since vote-ID leaves are never removed, a $\id{voteID}$ is admitted at most once per election: a package rebuilt with a reused $k$, or an accidental collision, is rejected and the client resamples;
+\item \emph{consistency}: every public value the proof uses ($\id{voteID}_v$, $\id{address}_v$, $pk_{PQ,v}$, $\id{slot}_v$, $\id{weight}_v$, $\id{pkgDigest}_v$) is the one derived from the same $\pkg_v$ bytes that the batch publishes and that the column views commit to.
+\end{enumerate}
+The admitted packages $B_b = (v_1,\dots,v_K)$ are ordered by $\id{voteID}$, so the
+sequencer chooses no order.
+
+\paragraph{Transition and hidden writes (\S7, \S8.4).}
+The slots of $B_b$ split into first writes and overwrites,
+\[
+\id{FW}_b = \set{\id{slot}_v : \id{slot}_v \notin \id{root}_{b-1}},\qquad
+\id{OW}_b = \set{\id{slot}_v : \id{slot}_v \mapsto \id{OCCUPIED} \in \id{root}_{b-1}},
+\]
+each proven by a Merkle (non-)membership path. The program inserts
+$\id{voteID}_v \mapsto \id{pkgDigest}_v$ for all $v \in B_b$ and $s \mapsto \id{OCCUPIED}$ for
+$s \in \id{FW}_b$, giving $\id{root}_b$. It publishes $\id{FW}_b$ and the counts
+$K$, $|\id{FW}_b|$, $\id{votersCount}_b \le \id{maxVoters}$, and \emph{nothing} about $\id{OW}_b$.
+
+\begin{intuition}
+Turnout is public, as in v2: the first write of a slot is listed. A revote is not. It
+appears as one more package among $K$, and no public value says which occupied slot it
+replaced; its anonymity set is every voter who has already voted. But the link is not
+lost: the sequencer, who had to learn the slots to check the census, leaves the committee a
+sealed note recording which slot each package wrote.
+\end{intuition}
+
+\paragraph{The sealed write log (\S8.5).} From a fresh batch seed the program derives,
+deterministically, a batch key $k_b$ and
+\begin{align}
+L_b &= \DEM.\id{Enc}\big(k_b,\ \ctx,\ (\id{slot}_{v_1}, \dots, \id{slot}_{v_K})\big)
+  && \text{(the write log, in admitted order)} \label{eq:log}\\
+(\kappa_{b,1}, \dots, \kappa_{b,\nu}) &= \text{Shamir shares of } k_b \text{ with threshold } \theta
+  && \text{(limb by limb, as } k_b \text{ is 256 bits and } p \text{ is 64)} \label{eq:kshares}\\
+w_{b,i} &= \Lock\big(pk_i,\ \kappa_{b,i} \cat r_{b,i}\big),\qquad
+  cm_{b,i} = \Hb(\ctx \cat \kappa_{b,i} \cat r_{b,i}) && (i \in [\nu]). \label{eq:kwrap}
+\end{align}
+The payload $\id{PL}_b = (L_b, (w_{b,i}, cm_{b,i})_i)$ is published with the batch. Because
+every value derives from the seed and the batch content, re-sealing the same content yields
+the same payload: the sequencer cannot equivocate about a batch's log. The same
+Shamir trick as for ballots applies: $\theta$ wardens together can read $L_b$; fewer learn
+nothing.
+
+\paragraph{Column views (\S8.7).} For later warden proofs, the program also commits to
+each warden's column of the batch,
+\[
+\id{CR}(v,i) = \big(\id{voteID}_v, \id{pkgDigest}_v, e_{v,i,1..n_f}, h_{v,i}, \Hb(ct_{v,i})\big),\qquad
+\]
+\[
+\id{viewsRoot}_b = \Hb\big(\id{viewsRoot}_{b-1},\ (\id{CR}(v,i))_{v \in B_b,\, i \in [\nu]},\ \id{FW}_b,\ \id{PL}_b\big),
+\]
+a running hash per warden, folded into one root and stored in the state tree. Every record
+is recomputable from the published packages; the views add no bytes.
+
+\paragraph{Batch proof and settlement (\S8.6).} The statement is
+$$\mathsf{x}_{\mathrm{batch}} = (\ctx, b, \id{root}_{b-1}, \id{root}_b, K, |\id{FW}_b|, \id{votersCount}_b, \id{censusRoot}, \id{pqKeyRoot}, \id{blobsDigest}_b),$$
+with $\id{censusRoot}$ and $\id{pqKeyRoot}$ the values $\R$ holds for the election, never prover-chosen,
+where $\id{blobsDigest}_b$ commits to the published bytes
+$\pkg_{v_1} \cat \dots \cat \pkg_{v_K} \cat \id{FW}_b \cat \id{PL}_b$. Besides
+$\rel{admission}$ for every admitted package, the program proves the per-batch relation
+$\rel{transition}$:
+\begin{enumerate}\renewcommand{\labelenumi}{(\alph{enumi})}\setcounter{enumi}{6}
+\item \emph{transition}: every $\id{slot}_v$ is classified as first write or overwrite by a
+  Merkle (non-)membership path against $\id{root}_{b-1}$; inserting the $K$ vote-ID leaves and
+  the $|\id{FW}_b|$ markers, and nothing else, yields $\id{root}_b$; the published
+  $\id{FW}_b$, $K$ and $|\id{FW}_b|$ are exactly those, and $\id{votersCount}_b \le \id{maxVoters}$;
+\item \emph{write log}: $k_b$, the Shamir coefficients, the KEM coins and the salts all
+  derive from the seed and the batch content; $L_b$ encrypts $(\id{slot}_{v_1},\dots,\id{slot}_{v_K})$
+  in admitted order; each $w_{b,i}$ is locked to the registered $pk_i$ and each $cm_{b,i}$
+  opens to the share inside $w_{b,i}$ \eqref{eq:log}--\eqref{eq:kwrap};
+\item \emph{views}: every $\id{CR}(v,i)$ is built from the admitted $\pkg_v$ bytes, in
+  $\id{voteID}$ order, identically for all $\nu$ wardens, and $\id{viewsRoot}_b$ folds them
+  onto $\id{viewsRoot}_{b-1}$ and is written at leaf $\id{0x8}$;
+\item \emph{binding}: the published bytes hash to $\id{blobsDigest}_b$, and the statement
+  carries $\ctx$, $b$ and $\id{censusRoot}$, so the proof fits one election, one batch
+  position and one census.
+\end{enumerate}
+The batch relation is their conjunction,
+\[
+\rel{batch} = \bigwedge_{v \in B_b} \rel{admission}(v) \;\wedge\; \rel{transition},
+\]
+with public statement $\mathsf{x}_{\mathrm{batch}}$ and private witness the packages, their
+ballot proofs, the census and key-map paths, the Merkle paths against $\id{root}_{b-1}$
+and the batch seed. Then
+\[
+\Q \to \DA: \text{the bytes},\qquad
+\Q \to \R: (\mathsf{x}_{\mathrm{batch}}, \pi^{batch}),\qquad \pi^{batch} \leftarrow \Prove_{\rel{batch}}(\mathsf{x}_{\mathrm{batch}}; \mathsf{w}),
+\]
+and $\R$ accepts iff the proof verifies, $\id{root}_{b-1}$ is the current root, and the
+blobs attached to the transaction hash to $\id{blobsDigest}_b$. It then sets
+$\id{root} \leftarrow \id{root}_b$ and records $(b, \id{viewsRoot}_b)$. Only now are the
+packages admitted; the ballot proofs themselves are never published.
+
+% ===========================================================================
+\section{Complaints and freeze}\label{sec:freeze}
+
+\paragraph{Warden scan (\S4, \S10.1).} At any time after settlement, warden $i$ reads its
+column and computes, for each admitted $v$,
+\begin{equation}\label{eq:open}
+K'_{v,i} = \Decaps(sk_i, ct_{v,i}),\qquad
+s'_{v,i,f} = e_{v,i,f} - \XOF(K'_{v,i}, \ctx)_f,\qquad
+h_{v,i} \overset{?}{=} \Hb(\ctx \cat s'_{v,i,1} \cat \dots \cat s'_{v,i,n_f} \cat K'_{v,i}).
+\end{equation}
+A match gives warden $i$ its \emph{opening} $(s'_{v,i}, K'_{v,i})$ of $h_{v,i}$, and by
+$\rel{ballot}$(ii)--(iii) and collision resistance, $s'_{v,i,f} = P^{(v)}_f(i)$.
+
+\paragraph{Complaint (\S9.2).} If the check fails, warden $i$ proves $\rel{cmpl}$:
+\begin{quote}
+I hold the $sk_i$ behind the registered $pk_i$; $\id{CR}(v,i)$ and $ct_{v,i}$ are
+authenticated under an on-chain $\id{viewsRoot}_b$; $K' = \Decaps(sk_i, ct_{v,i})$; and
+$h_{v,i} \ne \Hb(\ctx \cat (e_{v,i,f} - \XOF(K',\ctx)_f)_f \cat K')$.
+\end{quote}
+On a verifying proof, $\R$ adds $\id{pkgDigest}_v$ to the exclusion set $X$. Nothing else
+changes.
+
+\begin{intuition}
+This is the one check the ballot proof skipped, done by the one party able to do it, and
+it is itself a zero-knowledge proof, so a warden cannot exclude an honest vote; the KEM
+is deterministic given $sk_i$, so the outcome is objective. Complaints are open from the
+moment a package lands, so a voter with a buggy client learns while casting is still open
+and simply revotes. An excluded package is dropped from the count; the exclusion is
+public, the ballot is not.
+\end{intuition}
+
+\paragraph{Example: a complaint during casting.} A voter's buggy client builds a package
+whose $ct_i$ does not decapsulate to the $K_i$ it committed to in $h_i$; the ballot proof
+cannot see this, so the package is otherwise valid.
+\begin{enumerate}
+\item $\V \to \Q$: the package, its ballot proof and census proof.
+\item $\Q$ batches it, proves the batch, and $\R$ settles it: the package is admitted and
+  its bytes are in the blobs. Only now does anything exist to complain about.
+\item $\W_i$ reads the new records of its column, computes \eqref{eq:open} for the package
+  and finds $h_{v,i}$ does not match its opening. Every other warden's cell opens fine.
+\item $\W_i \to \R$: a $\rel{cmpl}$ proof. $\R$ adds $\id{pkgDigest}_v$ to $X$; the exclusion
+  is public, the reason is not.
+\item The voter's client sees its receipt $\id{voteID}_v$ excluded and casts a fresh
+  package for the same slot. The new package is the slot's latest write and counts; the
+  excluded one is superseded.
+\end{enumerate}
+Had $\W_i$ stayed silent instead, it could not have produced a contribution (\S\ref{sec:contrib}, clause (iii)
+needs an opening of every counted $h_{v,i}$), while the other wardens count the package
+normally: malformed transport costs the warden its seat, never the election its result
+(\S10.2). Had $\W_i$ complained only after casting closed, the exclusion would stand and
+the voter could no longer revote, which is why complaints are open from admission.
+
+\paragraph{Freeze (\S9.1, \S9.2).} When casting closes and in-flight batches have landed,
+$\R$ fixes the final state root $R_{\mathrm{cast}}$ and batch count $M$. After
+the complaint deadline it freezes $X$ (the exclusion set) and the snapshot
+\begin{equation}\label{eq:snap}
+\id{snap} = \big(R_{\mathrm{cast}},\ \id{xDigest},\ M,\ \id{viewsRoot}_M\big),
+\end{equation}
+against which every tally proof is stated. Here $\id{xDigest}$ commits to $X$ as a running
+fold: with $X = \set{d_1, \dots, d_m}$ in the order the complaints were accepted,
+\begin{equation}\label{eq:xdigest}
+\id{xDigest}_0 = 0,\qquad \id{xDigest}_j = \mathrm{keccak256}(\id{xDigest}_{j-1} \cat d_j),\qquad
+\id{xDigest} = \id{xDigest}_m,
+\end{equation}
+updated by the contract itself on each exclusion (hence keccak), with duplicates rejected.
+A tally proof that claims to apply $X$ replays \eqref{eq:xdigest} from its own copy of the
+set and must reach the frozen $\id{xDigest}$: that is how $X$ enters $\rel{contrib}$
+(Section~\ref{sec:contrib}, clause (ii)) without the statement listing it.
+
+% ===========================================================================
+\section{Tally}\label{sec:tally}
+
+Any $\theta$ wardens can now produce the result. Three sets structure the ceremony
+(\S10.4): the \emph{roster} $\Pi$ of wardens who joined, $|\Pi| \ge \theta$; the
+\emph{accepted dealers} $D \subseteq \Pi$ who contributed blinding; and the
+\emph{contributors} $\Gamma \subseteq \Pi$, $|\Gamma| = \theta$, whose sums are
+interpolated. If any set falls short of $\theta$ the attempt restarts with fresh
+randomness; nothing from a failed attempt reveals anything.
+
+\subsection{Join}\label{sec:join}
+Each participating $\W_i$ generates an ephemeral KEM pair $(epk_i, esk_i)$, signs
+$(\ctx, \id{snap}, epk_i)$ with its long-term signing key and posts the envelope to $\R$.
+A roster proof, which anyone can produce, checks every envelope and freezes
+$\Pi$. All ceremony traffic is encrypted to the $epk_i$, never to the long-term keys, and
+the $esk_i$ are destroyed after finalization: the published ceremony data stays
+unreadable even if a warden's key is stolen later.
+
+\subsection{Recovering the write log}\label{sec:writelog}
+Each $\W_i \in \Pi$ unlocks its own batch-key shares, $(\kappa_{b,i}, r_{b,i}) = $
+open$(sk_i, w_{b,i})$ for all $b \in [M]$, checks $cm_{b,i}$, and sends them to every other
+roster member, locked to their ephemeral keys and signed. Each member $j$ then collects, for
+each batch, any $\theta$ shares that open their commitments, say from the index set $T_b$, and
+\begin{equation}\label{eq:kb}
+k_b = \sum_{i \in T_b} \lambda^{T_b}_i\, \kappa_{b,i},\qquad
+(\id{slot}_{v_1}, \dots, \id{slot}_{v_K}) = \DEM.\id{Dec}(k_b, \ctx, L_b),
+\end{equation}
+the DEM tag confirming that the right key was recovered. Over all batches this yields the
+write log $\id{WL} = \set{(b, v, \id{slot}_v)}$, and for every occupied slot $s$ its
+\emph{final base}
+\begin{equation}\label{eq:finalbase}
+v^\star_s = \text{the package } v \text{ with } (b, v, s) \in \id{WL} \text{ and } b \text{ maximal},
+\end{equation}
+unique because a batch holds at most one package per slot. Consistency checks: the slots
+first seen in $\id{WL}$ match the public $\id{FW}_b$, and the number of distinct slots
+equals the public $\id{votersCount}_M$.
+
+\begin{intuition}
+This is the only step where ``who revoted'' is reconstructed, and it happens inside the
+roster. Before it, reading a log takes $\theta$ colluding wardens; after it, every roster
+member knows the write history (\S12.2). The public never does.
+\end{intuition}
+
+\subsection{Zero-blinding}\label{sec:blind}
+If the wardens published $S_{i,f} = F_f(i)$ raw, $\theta$ sums would determine $F_f$
+entirely. Any warden, roster member or not, could then evaluate $F_f$ at its own index and
+compare it with sums of the per-package shares it decoded in \eqref{eq:open}, testing which
+packages are final bases and so which slots were overwritten. To prevent this, the roster
+adds noise that vanishes at $x = 0$ (\S10.3).
+
+Each dealer $k \in \Pi$ samples, per field, a polynomial with \emph{no constant term},
+\begin{equation}\label{eq:g}
+g_{k,f}(X) = \sum_{j=1}^{\theta-1} c_{k,f,j}\, X^j \in \F[X]^{<\theta},\qquad c_{k,f,j} \sample \F,\qquad g_{k,f}(0) = 0,
+\end{equation}
+and for each $i \in \Pi$ sends $y_{k,i} = (g_{k,1}(i), \dots, g_{k,n_f}(i))$ locked to
+$epk_i$, together with a commitment $cm_{k,i} = \Hb(y_{k,i} \cat r_{k,i})$ and a proof
+$\rel{dealer}$ that every $cm_{k,i}$ and ciphertext is computed from one coefficient
+witness of the shape \eqref{eq:g}. The dealers whose proofs verify by the deadline form
+$D$, frozen on-chain, $|D| \ge \theta$. The total blinding at index $i$ is
+\begin{equation}\label{eq:G}
+G_f(i) = \sum_{k \in D} g_{k,f}(i) = \sum_{k \in D} y_{k,i,f}.
+\end{equation}
+
+\begin{intuition}
+$G_f$ is a random polynomial of degree $\le \theta-1$ through the origin. Adding it to
+$F_f$ leaves $F_f(0)$ untouched but randomizes every other coefficient, so the published
+points lie on a polynomial that is uniformly random given the result. One honest dealer
+suffices, and $|D| \ge \theta$ together with the corruption bound $f < \theta$ guarantees
+one. Evaluations are delivered only to the frozen roster: a warden outside it never
+learns $G_f$ at its index, which is exactly what the fingerprinting attack would need.
+\end{intuition}
+
+\subsection{Contribution}\label{sec:contrib}
+Each $\W_i \in \Pi$ computes, for every field,
+\begin{equation}\label{eq:sumshare}
+S_{i,f} = \sum_{\substack{s\ \text{occupied},\\ \id{pkgDigest}_{v^\star_s} \notin X}} s'_{v^\star_s, i, f} \;+\; G_f(i),
+\end{equation}
+and proves $\rel{contrib}$ with public statement $(\ctx, \id{snap}, i, \Hb(D), (S_{i,f})_f)$:
+\begin{enumerate}\renewcommand{\labelenumi}{(\roman{enumi})}
+\item[(0)] it holds the $sk_i$ behind the registered $pk_i$ of index $i$ (the witness contains the key seed), so the contribution is warden $i$'s;
+\item the column records, first-write lists and payloads it used fold to the
+  $\id{viewsRoot}_M$ in $\id{snap}$, every admitted package exactly once;
+\item each $k_b$ is reconstructed by \eqref{eq:kb} from $\theta$ shares opening their
+  $cm_{b,\cdot}$, and authenticates $L_b$; slots come from $L_b$; $v^\star_s$ is chosen by
+  \eqref{eq:finalbase}; $X$ is the set whose fold \eqref{eq:xdigest} equals the $\id{xDigest}$ in $\id{snap}$;
+\item for every counted package, $h_{v,i} = \Hb(\ctx \cat s'_{v,i} \cat K'_{v,i})$: the
+  opening matches the admitted commitment (no KEM inside the proof);
+\item for every $k \in D$, $cm_{k,i} = \Hb(y_{k,i} \cat r_{k,i})$;
+\item $S_{i,f}$ equals \eqref{eq:sumshare}.
+\end{enumerate}
+$\W_i \to \R: ((S_{i,f})_f, \pi^{contrib}_i)$. The statement carries no count of counted or
+excluded packages.
+
+\subsection{Finalization}\label{sec:final}
+Once $\R$ holds $\theta$ verified contributions bound to the same $(\id{snap}, D)$, from
+the index set $\Gamma$, anyone triggers
+\begin{equation}\label{eq:tally}
+T_f = \sum_{i \in \Gamma} \lambda^{\Gamma}_i\, S_{i,f} \bmod p,\qquad f \in [n_f],
+\end{equation}
+computed by the contract itself. $(T_f)_f$ is the result. Participants erase $esk_i$,
+every $\kappa$, every $k_b$ and every recovered share.
+
+% ===========================================================================
+\section{Why it is correct, and what it hides}\label{sec:correct}
+
+\begin{lemma}[Exact tally]\label{lem:correct}
+Let $\mathcal{S}$ be the set of occupied slots whose final base is not in $X$, and for
+$s \in \mathcal{S}$ let $b^{(s)}_f$ and $P^{(s)}_f$ be the ballot value and sharing polynomial
+of $v^\star_s$ for field $f$. If every contribution in $\Gamma$ satisfies $\rel{contrib}$
+and every counted package satisfied $\rel{ballot}$, then $T_f = \sum_{s \in \mathcal{S}} b^{(s)}_f$.
+\end{lemma}
+
+\begin{proof}
+By $\rel{contrib}$(i)--(ii) every member of $\Gamma$ derives the same $\id{WL}$ from the
+same on-chain $\id{snap}$, hence the same $\mathcal{S}$ and the same $v^\star_s$. By
+$\rel{ballot}$(ii)--(iii), $\rel{contrib}$(iii) and collision resistance of $\Hb$, the
+opening $s'_{v^\star_s,i,f}$ equals $P^{(s)}_f(i)$. By $\rel{contrib}$(iv)--(v),
+\[
+S_{i,f} = \sum_{s \in \mathcal{S}} P^{(s)}_f(i) + \sum_{k \in D} g_{k,f}(i) = F_f(i),\qquad
+F_f := \sum_{s \in \mathcal{S}} P^{(s)}_f + \sum_{k \in D} g_{k,f}.
+\]
+Every summand has degree $\le \theta-1$: the $P^{(s)}_f$ by $\rel{ballot}$(ii) under the
+public $\theta$, the $g_{k,f}$ by $\rel{dealer}$ and \eqref{eq:g}. So
+$\deg F_f \le \theta - 1$ and \eqref{eq:lagrange} gives
+\[
+T_f = \sum_{i \in \Gamma} \lambda^\Gamma_i F_f(i) = F_f(0)
+    = \sum_{s \in \mathcal{S}} P^{(s)}_f(0) + \sum_{k \in D} g_{k,f}(0)
+    = \sum_{s \in \mathcal{S}} b^{(s)}_f + 0 .
+\]
+Since $\id{maxValue}\cdot\id{maxVoters} \le 2^{61} < p$, the field sum is the integer sum.
+\end{proof}
+
+\begin{proposition}[What the published data reveals]\label{prop:priv}
+\begin{enumerate}
+\item[(a)] \emph{Masked shares.} To any party other than warden $i$, $(e_{i,f})_f$ is
+  indistinguishable from uniform, under the security of the KEM and the XOF: $K_i$ is
+  hidden by $ct_i$ and $\id{mask}_i$ is pseudo-random given $K_i$. Even with every mask
+  removed, fewer than $\theta$ shares of a ballot are independent of it by (S1).
+\item[(b)] \emph{Sum-shares.} If at least one $k \in D$ sampled its $c_{k,f,j}$ uniformly,
+  then $F_f$ is uniform among polynomials of degree $\le \theta - 1$ with constant term
+  $T_f$, independently of the $P^{(s)}_f$. Hence the published $(S_{i,f})_{i \in \Gamma}$,
+  and any evaluation of $F_f$, reveal nothing beyond $T_f$.
+\item[(c)] \emph{Write history.} Which slot a package wrote is a plaintext of $L_b$ under
+  $k_b$, which requires $\theta$ shares $\kappa_{b,i}$ by (S1). Publicly visible are only
+  $\id{FW}_b$ and the counts $K$, $|\id{FW}_b|$ per batch.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}[Proof of (b)]
+Write $F_f = T_f + \sum_{j=1}^{\theta-1} \alpha_j x^j$. Each $\alpha_j$ is the sum of the
+corresponding coefficients of the $P^{(s)}_f$ and of all $g_{k,f}$; adding one uniform
+$c_{k,f,j}$ makes $\alpha_j$ uniform and independent of everything else. The constant term
+is $T_f$ because every $g_{k,f}(0) = 0$.
+\end{proof}
+
+\paragraph{Who learns what (\S12).}
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{4.2cm}>{\raggedright\arraybackslash}p{10.6cm}@{}}
+\toprule
+Party & Learns \\
+\midrule
+Public, forever & all packages, turnout and when each slot first voted, how many revotes each batch held, $X$, the result. Never a ballot; never which package belongs to which slot. \\
+The voter's sequencer & that this slot voted or revoted in the batches it sealed (it checked the census). Never a ballot or a share. \\
+Fewer than $\theta$ wardens & nothing about ballots, even with quantum computers and the full archive: their shares are noise by (S1), and the only computational lock is ML-KEM. Before a tally, nothing about revotes either. \\
+Roster members after a tally & the complete write history (which slot each package wrote), by Section~\ref{sec:writelog}. Still nothing about ballots. \\
+$\theta$ or more colluding wardens & every ballot and every write log: the standard threshold boundary. The organizer chooses the committee accordingly. \\
+Anyone, about integrity & nothing to trust: voter, sequencer and warden each move only with a proof, and $\R$ computes the result itself. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ===========================================================================
+\section{Proof systems}\label{sec:proofs}
+
+Two proof systems carry every relation (\S6, \S8, \S12.4): the \emph{ballot STARK}, a
+Plonky3 STARK over $\F$ with Blake3 everywhere, proven in the voter's browser (WASM), and
+\emph{ZisK}, a RISC-V zkVM whose guest programs are pinned per registry deployment and
+proven on a GPU. Both are hash-based, hence post-quantum and zero-knowledge. A ZisK proof
+that $\R$ must verify is wrapped in a BN254 PlonK proof for cheap on-chain verification
+(\S12.5, the one non-quantum-safe element, Section~\ref{sec:setting}); off-chain
+verifiers check the inner STARK directly. Ballot proofs are never published and are
+verified only inside the batch guest.
+
+\begin{center}
+\small
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{7.3cm}@{}}
+\toprule
+Relation & System & Prover & Verifier & Statement, introduced in \\
+\midrule
+$\rel{ballot}$ & Plonky3 STARK & voter $\V$, browser & batch guest (in-proof) & one package is a valid masked sharing by the holder of $sk$; Section~\ref{sec:cast} (\S6) \\
+$\rel{keygen}$ & ZisK, wrapped & warden $\W_i$ & $\R$ & a registered KEM pair derives from a committed seed and passes an encaps/decaps self-test; Section~\ref{sec:setting}, Keys (\S4) \\
+$\rel{batch}$ & ZisK, wrapped & sequencer $\Q$ & $\R$ & $\bigwedge_v \rel{admission}(v) \wedge \rel{transition}$: admission of $K$ packages, the state transition, the sealed write log, the column views, the blob binding; Section~\ref{sec:batch} (\S8) \\
+$\rel{cmpl}$ & ZisK, wrapped & warden $\W_i$ & $\R$ & $ct_{v,i}$ does not open to the admitted $h_{v,i}$ under $sk_i$; Section~\ref{sec:freeze} (\S9.2) \\
+$\rel{roster}$ & ZisK, wrapped & anyone & $\R$ & every join envelope's SLH-DSA signature and KEM key validity, yielding $\Pi$; Section~\ref{sec:join} (\S10.4) \\
+$\rel{dealer}$ & ZisK, wrapped & dealer $\W_k \in \Pi$ & $\R$ & the delivered evaluations and commitments come from one polynomial with $g(0) = 0$; Section~\ref{sec:blind} (\S10.3) \\
+$\rel{contrib}$ & ZisK, wrapped & warden $\W_i \in \Pi$ & $\R$ & $S_{i,f}$ sums the openings of every counted final base plus the blinding, over the whole frozen history; Section~\ref{sec:contrib} (\S10.1) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Only $\rel{ballot}$ runs on a voter's device; everything else is proven by a party with a
+GPU. Only $\rel{cmpl}$ ever runs a KEM decapsulation inside a proof, and only the batch guest
+runs encapsulations (for the write-log wraps, Section~\ref{sec:batch}); no tally proof
+touches the KEM, which is what makes malformed transport harmless to the result (\S10.2).
+
+% ===========================================================================
+\clearpage
+\begin{landscape}
+\section{Data flow}\label{sec:flow}
+
+Lanes are the parties; time runs downward. Solid arrows are messages, dashed arrows are
+reads of published data, boxes are local computations. A \kem{} tag marks data that is
+sent or stored as a KEM ciphertext or key (the only items whose size depends on the KEM).
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm,
+  lanehead/.style={draw,rounded corners=2pt,fill=gray!15,font=\small\bfseries,minimum width=2.8cm,minimum height=0.55cm},
+  lifeline/.style={gray!60,thin},
+  msg/.style={-{Stealth[length=2mm]},thick},
+  dmsg/.style={-{Stealth[length=2mm]},thick,dashed,gray!50!black},
+  lbl/.style={font=\scriptsize,fill=white,inner sep=1.5pt,align=center},
+  act/.style={draw,rounded corners=1pt,fill=yellow!12,font=\scriptsize,inner sep=2.5pt,align=center},
+  bandlbl/.style={anchor=west,font=\scriptsize\itshape,text=gray!40!black,inner sep=2pt}]
+\newcommand{\rowy}[1]{-0.6*#1}
+\newcommand{\band}[4]{\fill[#3] (-0.4,{\rowy{#1}+0.3}) rectangle (25.4,{\rowy{#2}-0.3}); \node[bandlbl] at (-0.4,{\rowy{#1}}) {#4};}
+\newcommand{\lane}[2]{\node[lanehead] at (#1,0) {#2}; \draw[lifeline] (#1,-0.3) -- (#1,{\rowy{21}-0.4});}
+\newcommand{\msg}[4]{\draw[msg] (#1,{\rowy{#3}}) -- (#2,{\rowy{#3}}) node[midway,above,lbl] {#4};}
+\newcommand{\dmsg}[4]{\draw[dmsg] (#1,{\rowy{#3}}) -- (#2,{\rowy{#3}}) node[midway,above,lbl] {#4};}
+\newcommand{\act}[3]{\node[act] at (#1,{\rowy{#2}}) {#3};}
+\newcommand{\actw}[3]{\node[act,anchor=west] at (#1,{\rowy{#2}}) {#3};}
+\band{1}{3}{gray!9}{Setup (\S\ref{sec:setting})}
+\band{4}{6}{white}{Casting (\S\ref{sec:cast}), per package}
+\band{7}{11}{gray!9}{Batching (\S\ref{sec:batch}), per batch}
+\band{12}{14}{white}{Complaints and freeze (\S\ref{sec:freeze})}
+\band{15}{21}{gray!9}{Tally (\S\ref{sec:tally})}
+\lane{0}{Voter $\V$} \lane{6}{Sequencer $\Q$} \lane{12}{Registry $\R$} \lane{18}{Blobs $\DA$} \lane{24}{Wardens $\W_i$}
+% setup
+\msg{24}{12}{2}{register $(\Hb(pk_i), \Hb(pk^{sig}_i))$, once per epoch}
+\act{12}{3}{$\Org \to \R$: census root, ballot rules, committee $(\nu, \theta, (pk_i)_i)$}
+% casting
+\actw{-0.3}{5}{build $\pkg$: $P_f$, $(ct_i, K_i)$\kem, $e_{i,f} = P_f(i) + \id{mask}_{i,f}$, $h_i$; prove $\pi^{ballot}$ \eqref{eq:share}--\eqref{eq:commit}}
+\msg{0}{6}{6}{$(\pkg$\kem$, \pi^{ballot}, \id{censusProof})$, private channel}
+% batching
+\act{6}{8}{zkVM: verify $\pi^{ballot}$, census, slots; $\id{root}_b$, $\id{FW}_b$;\\ seal $L_b$, share $k_b$ into $(w_{b,i}, cm_{b,i})_i$\kem; $\id{viewsRoot}_b$; $\pi^{batch}$}
+\msg{6}{18}{9}{$\pkg_{v_1} \cat \dots \cat \pkg_{v_K}$\kem$ \cat \id{FW}_b \cat \id{PL}_b$\kem}
+\msg{6}{12}{10}{$(\mathsf{x}_{\mathrm{batch}}, \pi^{batch})$; $\R$ sets $\id{root}_b$, $(b, \id{viewsRoot}_b)$}
+\dmsg{18}{24}{11}{column $i$: $K' = \Decaps(sk_i, ct_{v,i})$\kem, $s' = e - \XOF(K')$, check $h_{v,i}$ \eqref{eq:open}}
+% complaints and freeze
+\msg{24}{12}{13}{complaint $\pi^{cmpl}$ on a package whose $h_{v,i}$ fails; $X \leftarrow X \cup \set{\id{pkgDigest}_v}$}
+\act{12}{14}{freeze: $\id{snap} = (R_{\mathrm{cast}}, \id{xDigest}, M, \id{viewsRoot}_M)$}
+% tally
+\msg{24}{12}{16}{join with ephemeral $epk_i$\kem; roster proof freezes $\Pi$ (\S\ref{sec:join})}
+\msg{24}{18}{17}{dealer $k$: $y_{k,i} = g_{k,\cdot}(i)$ locked to $epk_i$\kem, $cm_{k,i}$, $\pi^{dealer}$; $\R$ freezes $D$ (\S\ref{sec:blind})}
+\msg{24}{18}{18}{batch-key shares $(\kappa_{b,i}, r_{b,i})_b$ locked to each $epk_j$\kem, $j \in \Pi$ (\S\ref{sec:writelog})}
+\dmsg{18}{24}{19}{$k_b = \sum \lambda_i \kappa_{b,i}$\kem, decrypt $L_b$, build $\id{WL}$, pick $v^\star_s$ \eqref{eq:kb}--\eqref{eq:finalbase}}
+\msg{24}{12}{20}{$S_{i,f} = \sum_{s} s'_{v^\star_s,i,f} + G_f(i)$ with $\pi^{contrib}$ \eqref{eq:sumshare}}
+\act{12}{21}{$T_f = \sum_{i \in \Gamma} \lambda^\Gamma_i S_{i,f}$ \eqref{eq:tally}}
+\end{tikzpicture}}
+\end{center}
+\end{landscape}
+
+% ===========================================================================
+\appendix
+\section{Variant: KEM transport through a Wardens Hub}\label{sec:hub}
+
+\subsection{DA cost of the base protocol as a function of the KEM ciphertext size}\label{sec:dacost}
+
+The batch formula below is an estimate.
+
+Let $c = |ct_i|$ be the KEM ciphertext size, $K$ the admitted packages of a batch,
+$\id{FW} \le K$ its first writes, $n_f$ the active fields and $B = 126{,}976$ the payload
+bytes of one blob; a batch may span at most 32 blobs (\S8.6).
+\begin{align*}
+\id{pkg}(c) &= 72 + \nu\,(32 + c + 8 n_f) && \text{(\S8.6)}\\
+\id{batch}(c) &\approx K \cdot \id{pkg}(c) + 8(K + \id{FW}) + \nu\,(c + 96) + 32 && \text{(estimate)}\\
+\id{blobs}(c) &= \lceil \id{batch}(c) / B \rceil \\
+K_{\max}(c) &= \big\lfloor (32B - \nu\,(c + 96) - 32) / (\id{pkg}(c) + 16) \big\rfloor
+\end{align*}
+$K_{\max}(c)$ is the largest number of packages one batch can hold under the 32-blob cap:
+the cap's bytes minus the fixed per-batch payload, divided by the bytes each package
+costs (its own size plus 8 B in the write log and, worst case, 8 B in the first-write
+list). A batch larger than $K_{\max}$ must be split, so $K_{\max}$ bounds how much work one
+batch proof amortizes and how many packages one settlement transaction can admit. It
+is a DA bound only: proving time per package binds first once $K_{\max}$ is in the
+thousands.
+
+Under the variant of Section~\ref{sec:hubvariant} the package carries a 32-byte hash per
+ciphertext instead of the ciphertext, so $\id{pkg}$ no longer depends on $c$; only the
+$\nu$ per-batch wraps, still in $\DA$, do:
+\begin{align*}
+\id{pkg}' &= 72 + \nu\,(64 + 8 n_f), &
+\id{batch}'(c) &\approx K \cdot \id{pkg}' + 8(K + \id{FW}) + \nu\,(c + 96) + 32 .
+\end{align*}
+In both designs the batch guest hashes every per-package ciphertext (\S8.7 in the base
+protocol; clause (k) in the variant), so the ciphertext bytes hashed and proven inside the
+sequencer's proof per batch are
+\[
+\id{hashed}(c) = K \cdot \nu \cdot c \qquad (\text{plus } \nu \cdot c \text{ for the per-batch wraps}),
+\]
+about $K \cdot \nu \cdot \lceil c/64 \rceil$ Blake3 compressions. This cost does not move
+with the ciphertexts: it is the same whether they go to $\DA$ or to $\Hub$.
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+$\nu = 8$, $n_f = 16$, $K = \id{FW} = 256$ & $c$ & $\id{pkg}$ & $\id{batch}$ & blobs & $K_{\max}$ \\ \midrule
+\multicolumn{6}{@{}l}{\emph{Base protocol: ciphertexts in the package, in $\DA$}} \\
+ML-KEM-768 (pinned) & 1,088 B & 10,056 B & 2.59 MB & 21 & 402 \\
+HQC-128 & 4,497 B & 37,328 B & 9.60 MB & 76 & 107 \\
+HQC-192 & 9,042 B & 73,688 B & 18.9 MB & 150 & 54 \\
+Classic McEliece 460896 (withdrawn, \S8.6) & 156 B & 2,600 B & 0.67 MB & 6 & 1,552 \\ \midrule
+\multicolumn{6}{@{}l}{\emph{Variant (Section~\ref{sec:hubvariant}): ciphertexts to the Hub, hashes in the package}} \\
+ML-KEM-768 & 1,088 B & 1,608 B & 0.43 MB & 4 & 2,496 \\
+HQC-128 & 4,497 B & 1,608 B & 0.45 MB & 4 & 2,479 \\
+HQC-192 & 9,042 B & 1,608 B & 0.49 MB & 4 & 2,456 \\
+Classic McEliece 460896 & 156 B & 1,608 B & 0.42 MB & 4 & 2,500 \\ \bottomrule
+\end{tabular}
+\end{center}
+HQC-128 is NIST level 1; the level-matched comparison to ML-KEM-768 is HQC-192.
+
+\subsection{The variant}\label{sec:hubvariant}
+
+The ciphertexts $(ct_{v,i})_i$ are the only KEM-sized part of a package and most of a
+batch's bytes. This variant keeps every proof, commitment and tally rule of
+Sections~\ref{sec:cast}--\ref{sec:correct} and changes only where the ciphertexts travel:
+to a relay, the \textbf{Wardens Hub} $\Hub$, instead of $\DA$. The rest of the package,
+the per-batch wraps $w_{b,i}$ ($\nu$ per batch, not per package) and all ceremony traffic
+are published as before.
+
+Note that the base protocol already hashes the ciphertexts inside the batch proof:
+the guest recomputes $\id{pkgDigest} = \Hb(\pkg)$ with $(ct_i)_i \subset \pkg$, the
+ballot statement's $\Hb((ct_i)_i)$, and each $\Hb(ct_{v,i})$ of the column records
+(\S8.7). The variant adds no hashing; it only stops publishing the bytes.
+
+\subsubsection{New party}\label{sec:hub-party}
+$\Hub$: a relay with a registered account and signing key (\S4),
+\emph{trusted for availability only}. It sees what $\DA$ showed everyone in the base
+protocol, ciphertexts and their $\id{voteID}$, and nothing more. A deployment MAY run
+several hubs.
+
+\subsubsection{What changes}\label{sec:hub-changes}
+The sequencer now proves
+\[
+\rel{batch}' = \bigwedge_{v \in B_b} \rel{admission}'(v) \;\wedge\; \rel{transition},
+\]
+where $\rel{admission}'$ is $\rel{admission}$ with clauses (a)--(f) of
+Section~\ref{sec:batch} plus the two per-package clauses (k) and (l) introduced
+below (lettered after the batch relation's (a)--(j) so no clause is renamed), and
+$\rel{transition}$, clauses (g)--(j), is unchanged. Same prover, same system (ZisK, wrapped),
+one more public value in the statement ($\id{custodyRoot}$).
+
+\noindent Step by step:
+\begin{enumerate}
+\item \emph{Package split.} The voter publishes a hash per ciphertext instead of the
+  ciphertext:
+  \[
+  \pkg^{\mathrm{pub}} = \big(\id{version}, \id{processID}, \id{voteID}, E, (\id{hct}_i)_i, (h_i)_i, \id{pkgCommit}\big),
+  \]
+  \[
+  \id{hct}_i = \Hb(ct_i),\qquad
+  \pkg^{\mathrm{kem}} = (ct_i)_i ,
+  \]
+  with $\id{pkgDigest} = \Hb(\pkg^{\mathrm{pub}})$ and $(\id{hct}_i)_i$ in the ballot statement
+  in place of $\Hb((ct_i)_i)$. $\pkg^{\mathrm{pub}}$ is $72 + \nu(64 + 8 n_f)$ bytes
+  ($1{,}608$ B at $\nu = 8$, $n_f = 16$), independent of the KEM.
+\item \emph{Submission.} $\V \to \Q$: $(\pkg^{\mathrm{pub}}, \pkg^{\mathrm{kem}}, \pi^{ballot}, \id{censusProof})$, as before.
+\item \emph{Hashes proven.} The batch guest takes $(ct_{v,i})_i$ as private witness and
+  $\rel{admission}$ gains
+  \begin{itemize}
+  \item[(k)] \emph{transport hash}: $\id{hct}_{v,i} = \Hb(ct_{v,i})$ for all $i$,
+  \end{itemize}
+  so every published hash is proven to be the hash of bytes the sequencer held and
+  forwards to $\Hub$ (step 4). This is the same hashing the base guest already does
+  (\S8.7); only the bytes stop being published.
+\item \emph{Custody.} $\Q \to \Hub$: $(\id{pkgDigest}_v, (ct_{v,i})_i)$. $\Hub$ checks the
+  hashes, stores the ciphertexts and periodically posts to $\R$, from its account, a
+  \textbf{custody root} over the $\id{pkgDigest}$s it holds. $\rel{admission}$ gains
+  \begin{itemize}
+  \item[(l)] \emph{custody}: $\id{pkgDigest}_v$ is a leaf under a $\id{custodyRoot}$ that
+    $\R$ has recorded (carried in the batch statement),
+  \end{itemize}
+  so ``admitted'' still implies an accountable party holds every warden's ciphertext.
+\item \emph{Publication.} $\Q \to \DA$: $\pkg^{\mathrm{pub}}_{v_1} \cat \dots \cat \pkg^{\mathrm{pub}}_{v_K} \cat \id{FW}_b \cat \id{PL}_b$.
+  $\id{CR}(v,i)$ already carries $\id{hct}_{v,i}$, so views, complaints and contributions are
+  untouched.
+\item \emph{Delivery.} $\Hub \to \W_i$: $(\id{pkgDigest}_v, ct_{v,i})$ once the batch
+  settles; an offline warden's messages wait, and $\Hub$ retains every ciphertext through
+  the retention period (the role \S4 gave to warden self-capture and archives). Warden
+  $i$ accepts a delivery iff $\Hb(ct_{v,i}) = \id{hct}_{v,i}$ of its column record, then
+  scans as in \eqref{eq:open}. Anyone can run that check: $\id{hct}_{v,i}$ is in the
+  published package, the ballot statement and $\id{CR}(v,i)$ under $\id{viewsRoot}_b$, and
+  (k) proves it hashes real bytes, so a delivered ciphertext is linked to the verified
+  proof and a wrong one is rejected by the hash, not by trust in $\Hub$.
+\end{enumerate}
+
+\subsubsection{What moves in the trust model}\label{sec:hub-trust}
+\begin{itemize}
+\item \emph{Integrity and privacy: unchanged.} The tally depends on the commitments $h$,
+  never on transport (\S10.2); $\Hub$ learns what the public learned before. Ciphertexts
+  are no longer public forever, so a future KEM break must first obtain them from $\Hub$
+  or a warden: the harvest-now surface shrinks.
+\item \emph{Availability of transport: from any archive to $\Hub$.} A $\Hub$ that attests
+  custody and then withholds deprives the affected wardens of their openings; they can
+  neither contribute nor complain, since non-delivery is not provable. This is the
+  availability lever malformed transport already is (\S10.2), now held by one designated
+  party: the $\nu - \theta$ margin absorbs it per warden, withholding from more stalls the
+  tally, and the fault is attributable off-chain, never provable on-chain.
+\item \emph{Admission latency.} A package is admissible only after $\Hub$ has posted a
+  root covering it. The custody root is an account-authorized, proof-less message, the
+  same liveness-only classical dependency as warden joins (\S4, \S12.5). Dropping the
+  attestation removes the latency but breaks ``admitted implies openable'': a sequencer
+  could admit a package and never forward its ciphertexts, leaving some wardens unable
+  to open or complain about a package that counts.
+\end{itemize}
+
+\subsubsection{DA effect}\label{sec:hub-da}
+A 256-package batch at $\nu = 8$, $n_f = 16$ drops from about
+$2.6$ MB (21 blobs) to about $0.42$ MB (4 blobs), independent of the KEM: a larger
+ciphertext changes only $\Hub$'s storage and the wardens' bandwidth, $\nu \cdot c$ per package.
+
+% ===========================================================================
+\section{Radix encoding of votes}\label{sec:radix}
+
+A ballot field $b_f \in \F$ (Section~\ref{sec:setting}) can carry a whole
+multi-candidate selection in one element. For $N$ candidates, allocating $B$ bits to
+each, encode the ballot value as
+\[
+v = \sum_{i=1}^{N} 2^{B(i-1)}\, c_i,\qquad c_i \in \{0,1\},
+\]
+where $c_i$ says whether the voter selects candidate $i$. This is a radix-$2^B$
+encoding: each candidate occupies its own $B$-bit block of the element.
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,
+  blk/.style={draw,minimum height=0.8cm,minimum width=2.2cm,font=\normalsize},
+  ann/.style={font=\scriptsize,text=gray!40!black}]
+  \node[blk] (cN) at (0,0) {$c_N$};
+  \node[blk,right=0 of cN] (cN1) {$c_{N-1}$};
+  \node[blk,right=0 of cN1,minimum width=1.2cm] (dots) {$\cdots$};
+  \node[blk,right=0 of dots] (c2) {$c_2$};
+  \node[blk,right=0 of c2] (c1) {$c_1$};
+  \foreach \n in {cN,cN1,c2,c1}
+    \draw[|<->|,thin] ([yshift=-0.22cm]\n.south west) -- ([yshift=-0.22cm]\n.south east) node[midway,below,ann] {$B$ bits};
+  \node[ann,below=0.75cm of cN.south] {$2^{B(N-1)}$};
+  \node[ann,below=0.75cm of cN1.south] {$2^{B(N-2)}$};
+  \node[ann,below=0.75cm of c2.south] {$2^{B}$};
+  \node[ann,below=0.75cm of c1.south] {$2^{0}$};
+  \node[ann,left=0.1cm of cN.west,yshift=-1.0cm,anchor=east] {weight:};
+  \draw[|<->|,thin] ([yshift=0.65cm]cN.north west) -- ([yshift=0.65cm]c1.north east) node[midway,above,font=\small] {encoded value $v$: $N \cdot B$ bits};
+  \node[ann,anchor=south west] at ([yshift=0.08cm]cN.north west) {most significant};
+  \node[ann,anchor=south east] at ([yshift=0.08cm]c1.north east) {least significant};
+\end{tikzpicture}
+\end{center}
+
+Because the tally is a plain sum of ballot values (Lemma~\ref{lem:correct}), adding $m$
+encoded ballots gives
+\[
+T = \sum_{j=1}^{m} v_j = \sum_{i=1}^{N} 2^{B(i-1)}\, t_i,\qquad
+t_i = \sum_{j=1}^{m} c_{j,i},
+\]
+where $t_i$ is the tally of candidate $i$. Provided $m < 2^B$, no block overflows into
+its neighbour, and each tally is read back as
+\[
+t_i = \Big\lfloor \frac{T}{2^{B(i-1)}} \Big\rfloor \bmod 2^B .
+\]
+In $\F = \mathbb{Z}_p$ the aggregate must also not wrap around, i.e.
+\[
+m \sum_{i=1}^{N} 2^{B(i-1)} = m\, \frac{2^{BN} - 1}{2^B - 1} < p .
+\]
+In the protocol's terms this is the registry bound
+$\id{maxValue} \cdot \id{maxVoters} \le 2^{61}$ of Section~\ref{sec:setting} with
+$\id{maxValue} = (2^{BN}-1)/(2^B-1)$ (every candidate selected) and
+$\id{maxVoters} \ge m$; with $p = 2^{64} - 2^{32} + 1$ that leaves $BN \le 61$ bits per
+field, e.g. $N = 6$ candidates at $B = 10$ bits (up to $1{,}023$ voters) or
+$N = 3$ at $B = 20$ (up to $10^6$ voters) in one of the $n_f \le 16$ fields.
+
+\end{document}
